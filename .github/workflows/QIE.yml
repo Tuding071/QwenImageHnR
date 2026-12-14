@@ -1,0 +1,95 @@
+name: Qwen Image Edit
+
+on:
+  workflow_dispatch:
+    inputs:
+      versions:
+        description: How many versions (1-10)
+        type: string
+        default: '1'
+      size:
+        description: Longest side in pixels
+        type: string
+        default: '768'
+      steps:
+        description: Sampling steps
+        type: string
+        default: '20'
+
+jobs:
+  edit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    env:
+      VERSIONS: ${{ inputs.versions }}
+      SIZE: ${{ inputs.size }}
+      STEPS: ${{ inputs.steps }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Unlock input
+        env:
+          ZIP_PASSWORD: ${{ secrets.ZIP_PASSWORD }}
+        run: |
+          [[ "$VERSIONS" =~ ^([1-9]|10)$ ]] || { echo "Versions must be 1-10"; exit 1; }
+          [ -n "$ZIP_PASSWORD" ] || { echo "Add the ZIP_PASSWORD secret"; exit 1; }
+          shopt -s nullglob nocaseglob
+          ZIPS=(*.zip)
+          [ ${#ZIPS[@]} -eq 1 ] || { echo "Put exactly one zip in the repo root"; exit 1; }
+          IN="$RUNNER_TEMP/in"
+          7z e -y -p"$ZIP_PASSWORD" -o"$IN" "${ZIPS[0]}" >/dev/null 2>&1 || { echo "Unzip failed (wrong password?)"; exit 1; }
+          IMGS=("$IN"/*.png "$IN"/*.jpg "$IN"/*.jpeg "$IN"/*.webp)
+          [ ${#IMGS[@]} -ge 1 ] || { echo "No image in the zip"; exit 1; }
+          [ -s "$IN/describe.txt" ] || { echo "describe.txt missing or empty"; exit 1; }
+          convert "${IMGS[0]}" -auto-orient -resize "${SIZE}x${SIZE}" "$IN/ref.png"
+          read W H < <(identify -format '%w %h\n' "$IN/ref.png")
+          echo "W=$(( (W + 16) / 32 * 32 ))" >> "$GITHUB_ENV"
+          echo "H=$(( (H + 16) / 32 * 32 ))" >> "$GITHUB_ENV"
+
+      - name: Build stable-diffusion.cpp
+        run: |
+          git clone --depth 1 --recursive --shallow-submodules https://github.com/leejet/stable-diffusion.cpp "$RUNNER_TEMP/sd"
+          cmake -S "$RUNNER_TEMP/sd" -B "$RUNNER_TEMP/sd/build" -DCMAKE_BUILD_TYPE=Release
+          cmake --build "$RUNNER_TEMP/sd/build" --target sd-cli -j"$(nproc)"
+
+      - name: Download models (about 11 GB)
+        run: |
+          mkdir "$RUNNER_TEMP/models" && cd "$RUNNER_TEMP/models"
+          HF=https://huggingface.co
+          get() { curl -fL --retry 5 -o "$1" "$2"; }
+          get dit.gguf $HF/unsloth/Qwen-Image-2.1-GGUF/resolve/main/qwen-image-2.1-Q4_K_M.gguf
+          get llm.gguf $HF/unsloth/Qwen3-VL-8B-Instruct-GGUF/resolve/main/Qwen3-VL-8B-Instruct-UD-Q4_K_XL.gguf
+          get mmproj.gguf $HF/Qwen/Qwen3-VL-8B-Instruct-GGUF/resolve/main/mmproj-Qwen3VL-8B-Instruct-F16.gguf
+          get vae.safetensors $HF/unsloth/Qwen-Image-2.1-FP8/resolve/main/vae/qwen_image_2.1_vae_bf16.safetensors
+
+      - name: Edit image (log goes inside the output zip)
+        id: edit
+        run: |
+          mkdir "$RUNNER_TEMP/out"
+          M="$RUNNER_TEMP/models"
+          BIN=$(find "$RUNNER_TEMP/sd/build" -type f -name sd-cli | head -n1)
+          "$BIN" \
+            --diffusion-model "$M/dit.gguf" \
+            --llm "$M/llm.gguf" \
+            --llm_vision "$M/mmproj.gguf" \
+            --vae "$M/vae.safetensors" \
+            -r "$RUNNER_TEMP/in/ref.png" \
+            -p "$(cat "$RUNNER_TEMP/in/describe.txt")" \
+            -W "$W" -H "$H" \
+            --steps "$STEPS" --cfg-scale 6.0 --sampling-method euler \
+            --diffusion-fa --mmap \
+            -s -1 -b "$VERSIONS" \
+            -o "$RUNNER_TEMP/out/edited.png" > "$RUNNER_TEMP/out/log.txt" 2>&1
+
+      - name: Lock output
+        if: always() && steps.edit.outcome != 'skipped'
+        env:
+          ZIP_PASSWORD: ${{ secrets.ZIP_PASSWORD }}
+        run: 7z a -tzip -mem=AES256 -p"$ZIP_PASSWORD" edited.zip "$RUNNER_TEMP"/out/* >/dev/null
+
+      - uses: actions/upload-artifact@v4
+        if: always() && steps.edit.outcome != 'skipped'
+        with:
+          name: edited-image
+          path: edited.zip
+          if-no-files-found: error
