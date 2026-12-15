@@ -21,6 +21,14 @@ on:
         description: How many versions (1-100)
         type: string
         default: '1'
+      flux_resolution:
+        description: flux2-klein working size (smaller = faster on CPU)
+        type: choice
+        options:
+          - '512'
+          - '768'
+          - '1024'
+        default: '768'
 
 jobs:
   inpaint:
@@ -32,7 +40,8 @@ jobs:
       NEED_PM: ${{ contains(fromJSON('["patchmatch","all-fast","all"]'), inputs.model) }}
       NEED_FLUX: ${{ contains(fromJSON('["flux2-klein","all"]'), inputs.model) }}
       NEED_QWEN: ${{ contains(fromJSON('["qwen-image-2.1","all"]'), inputs.model) }}
-      NEED_SD: ${{ contains(fromJSON('["flux2-klein","qwen-image-2.1","all"]'), inputs.model) }}
+      NEED_SD: ${{ contains(fromJSON('["qwen-image-2.1","all"]'), inputs.model) }}
+      FLUX_RES: ${{ inputs.flux_resolution }}
     steps:
       - uses: actions/checkout@v4
 
@@ -59,7 +68,10 @@ jobs:
       - name: Install packages
         run: |
           pip install -q torch --index-url https://download.pytorch.org/whl/cpu
-          pip install -q numpy pillow opencv-python-headless
+          pip install -q numpy pillow opencv-python-headless termcolor einops
+          if [ "$NEED_FLUX" = true ]; then
+            pip install -q diffusers transformers accelerate safetensors gguf huggingface_hub sentencepiece
+          fi
 
       - name: Free disk space
         if: env.NEED_SD == 'true'
@@ -69,26 +81,23 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/models
-          key: inpaint-${{ inputs.model }}-v2
+          key: inpaint-${{ inputs.model }}-v3
 
-      - name: Get models and code
+      - name: Get models and BallonsTranslator-vibe
         run: |
-          mkdir -p ~/models "$RUNNER_TEMP/code/lamapkg"
-          HF=https://huggingface.co
-          want() { [[ "$MODEL" == "$1" || "$MODEL" == all || "$MODEL" == all-fast ]]; }
-          get() {  # file url [sha256]
-            [ -f ~/models/"$1" ] || { curl -fL --retry 5 -o ~/models/"$1.part" "$2" && mv ~/models/"$1.part" ~/models/"$1"; } || { echo "::warning::download failed: $1"; return 0; }
-            [ -z "${3:-}" ] || echo "$3  $HOME/models/$1" | sha256sum -c - || rm ~/models/"$1"
-          }
-          want lama_large_512px && get lama_large_512px.ckpt $HF/dreMaz/AnimeMangaInpainting/resolve/main/lama_large_512px.ckpt 11d30fbb3000fb2eceae318b75d9ced9229d99ae990a7f8b3ac35c8d31f2c935
-          want big-lama && get big-lama.pt $HF/okaris/simple-lama/resolve/main/big-lama.pt
-          want lama_mpe && get lama_mpe.ckpt $HF/dreMaz/mit_models/resolve/main/lama_mpe.ckpt d625aa1b3e0d0408acfd6928aa84f005867aa8dbb9162480346a4e20660786cc
-          want aot && get aot_inpainter.ckpt $HF/dreMaz/mit_models/resolve/main/aot_inpainter.ckpt 878d541c68648969bc1b042a6e997f3a58e49b6c07c5636ad55130736977149f
-          # model code from BallonsTranslator (GPL-3.0), pinned to one commit
-          BASE=https://raw.githubusercontent.com/dmMaze/BallonsTranslator/8799852225022f066b6bf0a4b8ec5a4ce49ef7c9/ballontranslator/modules/inpaint
-          for f in lama.py ffc.py aot.py; do curl -fL --retry 5 -o "$RUNNER_TEMP/code/lamapkg/$f" "$BASE/$f"; done
-          sed -i '/^from ballontranslator/d' "$RUNNER_TEMP/code/lamapkg/aot.py"
-          touch "$RUNNER_TEMP/code/lamapkg/__init__.py"
+          mkdir -p ~/models/fork
+          if [[ "$MODEL" == big-lama || "$MODEL" == all || "$MODEL" == all-fast ]] && [ ! -f ~/models/big-lama.pt ]; then
+            curl -fL --retry 5 -o ~/models/big-lama.pt.part https://huggingface.co/okaris/simple-lama/resolve/main/big-lama.pt \
+              && mv ~/models/big-lama.pt.part ~/models/big-lama.pt || echo "::warning::big-lama download failed"
+          fi
+          # the app's own inpainting code (GPL-3.0), pinned to one commit; its models are fetched on first use
+          BV="$RUNNER_TEMP/bv"
+          git init -q "$BV" && cd "$BV"
+          git remote add origin https://github.com/CoSciBlog/BallonsTranslator-vibe
+          git fetch -q --depth 1 origin 4446aade078da473c9b4222d092b83ab820d72ba
+          git checkout -q FETCH_HEAD
+          ln -s ~/models/fork "$BV/data/models"
+          echo "BV_DIR=$BV" >> "$GITHUB_ENV"
 
       - name: Build PatchMatch
         if: env.NEED_PM == 'true'
@@ -127,17 +136,6 @@ jobs:
           mkdir -p ~/sdbin
           cp "$(find "$RUNNER_TEMP/sd/build" -type f -name sd-cli | head -n1)" ~/sdbin/
 
-      - name: Download FLUX.2 Klein (about 5 GB)
-        if: env.NEED_FLUX == 'true'
-        continue-on-error: true
-        run: |
-          mkdir -p "$RUNNER_TEMP/flux" && cd "$RUNNER_TEMP/flux"
-          HF=https://huggingface.co
-          get() { curl -fL --retry 5 -o "$1" "$2"; }
-          get dit.gguf $HF/unsloth/FLUX.2-klein-4B-GGUF/resolve/main/flux-2-klein-4b-Q4_K_M.gguf
-          get llm.gguf $HF/unsloth/Qwen3-4B-GGUF/resolve/main/Qwen3-4B-Q4_K_M.gguf
-          get vae.safetensors $HF/Comfy-Org/flux2-dev/resolve/main/split_files/vae/flux2-vae.safetensors
-
       - name: Download Qwen Image 2.1 (about 11 GB)
         if: env.NEED_QWEN == 'true'
         continue-on-error: true
@@ -153,7 +151,7 @@ jobs:
       - name: Inpaint
         run: |
           mkdir "$RUNNER_TEMP/out"
-          export FLUX_DIR="$RUNNER_TEMP/flux" QWEN_DIR="$RUNNER_TEMP/qwen"
+          export QWEN_DIR="$RUNNER_TEMP/qwen"
           cat > "$RUNNER_TEMP/code/inpaint.py" <<'PY'
           import glob, os, sys
           import cv2
@@ -250,20 +248,69 @@ jobs:
               return t.round().clip(0, 255).astype(np.uint8)[:h, :w]
 
           # Each loader returns fill(crop, crop_mask, version) -> filled crop of the same size
-          def load_lama(path, use_mpe, large):
-              import torch
-              from lamapkg.lama import load_lama_mpe
-              model = load_lama_mpe(path, device="cpu", use_mpe=use_mpe, large_arch=large)
+          FORK = ("lama_large_512px", "lama_mpe", "aot", "flux2-klein")
+          FORK_CFG = {}
+          _fb = {}
+
+          def fork_module():
+              # BallonsTranslator-vibe's own inpainters, without its GUI/OCR/translator parts
+              if "fb" not in _fb:
+                  import types
+                  repo = os.environ["BV_DIR"]
+                  sys.path.insert(0, repo)
+                  os.chdir(repo)  # the app uses paths like data/models/... relative to its folder
+                  pkg = types.ModuleType("modules")
+                  pkg.__path__ = [os.path.join(repo, "modules")]
+                  sys.modules["modules"] = pkg
+                  td = types.ModuleType("modules.textdetector")
+                  td.TextBlock = type("TextBlock", (), {})
+                  sys.modules["modules.textdetector"] = td
+                  import modules.inpaint.base as fb
+                  _fb["fb"] = fb
+              return _fb["fb"]
+
+          def fetch_files(cls):
+              import hashlib, subprocess
+              for e in cls.download_file_list or []:
+                  dest = e["files"]
+                  if not isinstance(dest, str) or "save_dir" in e:
+                      raise RuntimeError("unsupported download entry: " + repr(e)[:120])
+                  want = e.get("sha256_pre_calculated")
+                  def ok():
+                      if not os.path.exists(dest):
+                          return False
+                      if not want:
+                          return True
+                      h = hashlib.sha256()
+                      with open(dest, "rb") as f:
+                          for chunk in iter(lambda: f.read(1 << 20), b""):
+                              h.update(chunk)
+                      return h.hexdigest() == want
+                  if ok():
+                      continue
+                  os.makedirs(os.path.dirname(dest), exist_ok=True)
+                  print("Downloading", dest, flush=True)
+                  subprocess.run(["curl", "-fL", "--retry", "5", "-o", dest + ".part", e["url"]], check=True)
+                  os.replace(dest + ".part", dest)
+                  if not ok():
+                      raise RuntimeError("checksum mismatch for " + dest)
+
+          def load_fork(name):
+              fb = fork_module()
+              cls = fb.INPAINTERS.module_dict[name]
+              fetch_files(cls)
+              inp = cls()
+              inp._load_model()
               def fill(img, mask, version):
-                  ti, tm = tensors(img, mask)
-                  ti = ti / 255
-                  with torch.no_grad():
-                      if use_mpe:
-                          rel, _, direct = model.load_masked_position_encoding(tm[0, 0].numpy())
-                          out = model(ti * (1 - tm), tm, torch.LongTensor(rel)[None], torch.LongTensor(direct)[None])
-                      else:
-                          out = model(ti * (1 - tm), tm)
-                  return to_image(out[0].permute(1, 2, 0).numpy() * 255, *mask.shape)
+                  size = int(FORK_CFG["size"])
+                  if name == "flux2-klein":
+                      import torch
+                      inp.params["max_resolution"]["value"] = size
+                      torch.manual_seed(41 + version)  # versions differ by seed
+                  else:
+                      inp.inpaint_size = size
+                  out = inp._inpaint(np.ascontiguousarray(img), np.ascontiguousarray(mask))
+                  return np.asarray(out).clip(0, 255).astype(np.uint8)
               return fill
 
           def load_big_lama(path):
@@ -274,17 +321,6 @@ jobs:
                   with torch.no_grad():
                       out = model(ti / 255 * (1 - tm), tm)
                   return to_image(out[0].permute(1, 2, 0).numpy() * 255, *mask.shape)
-              return fill
-
-          def load_aot(path):
-              import torch
-              from lamapkg.aot import load_aot_model
-              model = load_aot_model(path, "cpu")
-              def fill(img, mask, version):
-                  ti, tm = tensors(img, mask, 128)
-                  with torch.no_grad():
-                      out = model((ti / 127.5 - 1) * (1 - tm), tm)
-                  return to_image((out[0].permute(1, 2, 0).numpy() + 1) * 127.5, *mask.shape)
               return fill
 
           def load_patchmatch():
@@ -316,7 +352,7 @@ jobs:
                          "--diffusion-model", f"{m}/dit.gguf", "--llm", f"{m}/llm.gguf", "--vae", f"{m}/vae.safetensors",
                          "-r", ref_path, "-p", prompt, "-W", str(W), "-H", str(H)]
                   if kind == "qwen":
-                      cmd += ["--llm_vision", f"{m}/mmproj.gguf", "--steps", "8", "--cfg-scale", "6.0"]
+                      cmd += ["--llm_vision", f"{m}/mmproj.gguf", "--steps", "20", "--cfg-scale", "6.0"]
                   else:
                       cmd += ["--steps", "4", "--cfg-scale", "1.0"]
                   cmd += ["--sampling-method", "euler", "--diffusion-fa", "--mmap", "-s", str(41 + version), "-o", out_path]
@@ -339,7 +375,7 @@ jobs:
               ch, cw = m.shape
 
               small, sm = img, m
-              if max(ch, cw) > size:
+              if size and max(ch, cw) > size:
                   s = size / max(ch, cw)
                   dim = (max(1, round(cw * s)), max(1, round(ch * s)))
                   small = cv2.resize(img, dim, interpolation=cv2.INTER_AREA)
@@ -354,19 +390,19 @@ jobs:
               return result
 
           FAST = ["lama_large_512px", "big-lama", "lama_mpe", "aot", "patchmatch"]
-          SD = {"flux2-klein": (1024, 8), "qwen-image-2.1": (768, 8)}  # (crop size, mask grow); versions differ by seed
+          SD = {"qwen-image-2.1": (768, 8)}  # (crop size, mask grow); versions differ by seed
 
           def main():
               folder, outdir, choice = sys.argv[1], sys.argv[2], os.environ["MODEL"]
-              names = {"all-fast": FAST, "all": FAST + list(SD)}.get(choice, [choice])
+              names = {"all-fast": FAST, "all": FAST + ["flux2-klein"] + list(SD)}.get(choice, [choice])
               models = os.path.expanduser("~/models")
               loaders = {
-                  "lama_large_512px": lambda: load_lama(f"{models}/lama_large_512px.ckpt", False, True),
-                  "lama_mpe": lambda: load_lama(f"{models}/lama_mpe.ckpt", True, False),
+                  "lama_large_512px": lambda: load_fork("lama_large_512px"),
+                  "lama_mpe": lambda: load_fork("lama_mpe"),
                   "big-lama": lambda: load_big_lama(f"{models}/big-lama.pt"),
-                  "aot": lambda: load_aot(f"{models}/aot_inpainter.ckpt"),
+                  "aot": lambda: load_fork("aot"),
                   "patchmatch": load_patchmatch,
-                  "flux2-klein": lambda: load_sd("flux"),
+                  "flux2-klein": lambda: load_fork("flux2-klein"),
                   "qwen-image-2.1": lambda: load_sd("qwen"),
               }
               o_path, m_path = find_pair(folder)
@@ -380,6 +416,11 @@ jobs:
                       for i, (size, grow) in enumerate(VARIANTS[: int(os.environ["VERSIONS"])], 1):
                           if name in SD:
                               size, grow = SD[name]
+                          if name in FORK:
+                              if name == "flux2-klein":
+                                  size, grow = int(os.environ.get("FLUX_RES") or 768), 8
+                              FORK_CFG["size"] = size
+                              size = 0  # the app's own code does the resizing
                           result = inpaint(fill, orig, mask, size, grow, i)
                           Image.fromarray(result).save(os.path.join(outdir, f"{name}_v{i}.png"))
                           done += 1
