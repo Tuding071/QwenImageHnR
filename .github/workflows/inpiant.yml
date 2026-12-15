@@ -85,7 +85,7 @@ jobs:
 
       - name: Get models and BallonsTranslator-vibe
         run: |
-          mkdir -p ~/models/fork
+          mkdir -p ~/models/fork "$RUNNER_TEMP/code"
           if [[ "$MODEL" == big-lama || "$MODEL" == all || "$MODEL" == all-fast ]] && [ ! -f ~/models/big-lama.pt ]; then
             curl -fL --retry 5 -o ~/models/big-lama.pt.part https://huggingface.co/okaris/simple-lama/resolve/main/big-lama.pt \
               && mv ~/models/big-lama.pt.part ~/models/big-lama.pt || echo "::warning::big-lama download failed"
