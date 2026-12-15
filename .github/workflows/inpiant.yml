@@ -316,7 +316,7 @@ jobs:
                          "--diffusion-model", f"{m}/dit.gguf", "--llm", f"{m}/llm.gguf", "--vae", f"{m}/vae.safetensors",
                          "-r", ref_path, "-p", prompt, "-W", str(W), "-H", str(H)]
                   if kind == "qwen":
-                      cmd += ["--llm_vision", f"{m}/mmproj.gguf", "--steps", "20", "--cfg-scale", "6.0"]
+                      cmd += ["--llm_vision", f"{m}/mmproj.gguf", "--steps", "8", "--cfg-scale", "6.0"]
                   else:
                       cmd += ["--steps", "4", "--cfg-scale", "1.0"]
                   cmd += ["--sampling-method", "euler", "--diffusion-fa", "--mmap", "-s", str(41 + version), "-o", out_path]
