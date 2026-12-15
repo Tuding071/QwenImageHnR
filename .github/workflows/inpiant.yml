@@ -1,0 +1,169 @@
+name: Inpaint
+
+on:
+  workflow_dispatch:
+    inputs:
+      model:
+        description: Inpaint model
+        type: choice
+        options:
+          - lama_large_512px
+        default: lama_large_512px
+      versions:
+        description: How many versions (1-10)
+        type: string
+        default: '1'
+
+jobs:
+  inpaint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      MODEL: ${{ inputs.model }}
+      VERSIONS: ${{ inputs.versions }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Unlock input
+        env:
+          ZIP_PASSWORD: ${{ secrets.ZIP_PASSWORD }}
+        run: |
+          [[ "$VERSIONS" =~ ^([1-9]|10)$ ]] || { echo "Versions must be 1-10"; exit 1; }
+          [ -n "$ZIP_PASSWORD" ] || { echo "Add the ZIP_PASSWORD secret"; exit 1; }
+          shopt -s nullglob nocaseglob
+          ZIPS=(*.zip)
+          [ ${#ZIPS[@]} -eq 1 ] || { echo "Put exactly one zip in the repo root"; exit 1; }
+          7z e -y -p"$ZIP_PASSWORD" -o"$RUNNER_TEMP/in" "${ZIPS[0]}" >/dev/null 2>&1 || { echo "Unzip failed (wrong password?)"; exit 1; }
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install packages
+        run: |
+          pip install -q torch --index-url https://download.pytorch.org/whl/cpu
+          pip install -q numpy pillow opencv-python-headless
+
+      - name: Cache model
+        uses: actions/cache@v4
+        with:
+          path: ~/models
+          key: lama_large_512px-v1
+
+      - name: Get model and code
+        run: |
+          mkdir -p ~/models "$RUNNER_TEMP/code/lamapkg"
+          CKPT=~/models/lama_large_512px.ckpt
+          [ -f "$CKPT" ] || curl -fL --retry 5 -o "$CKPT" https://huggingface.co/dreMaz/AnimeMangaInpainting/resolve/main/lama_large_512px.ckpt
+          echo "11d30fbb3000fb2eceae318b75d9ced9229d99ae990a7f8b3ac35c8d31f2c935  $CKPT" | sha256sum -c -
+          echo "CKPT=$CKPT" >> "$GITHUB_ENV"
+          # model code from BallonsTranslator (GPL-3.0), pinned to one commit
+          BASE=https://raw.githubusercontent.com/dmMaze/BallonsTranslator/8799852225022f066b6bf0a4b8ec5a4ce49ef7c9/ballontranslator/modules/inpaint
+          for f in lama.py ffc.py; do curl -fL --retry 5 -o "$RUNNER_TEMP/code/lamapkg/$f" "$BASE/$f"; done
+          touch "$RUNNER_TEMP/code/lamapkg/__init__.py"
+
+      - name: Inpaint
+        run: |
+          mkdir "$RUNNER_TEMP/out"
+          cat > "$RUNNER_TEMP/code/inpaint.py" <<'PY'
+          import glob, os, sys
+          import cv2
+          import numpy as np
+          from PIL import Image, ImageOps
+
+          # (processing size, mask grow in px) - version 1 is the default
+          VARIANTS = [(1536, 4), (1536, 12), (1536, 20), (1024, 4), (1024, 12),
+                      (768, 4), (1536, 0), (768, 12), (512, 8), (2048, 4)]
+
+          def load(folder, name):
+              hits = [p for p in glob.glob(os.path.join(folder, "*"))
+                      if os.path.splitext(os.path.basename(p))[0] == name]
+              if len(hits) != 1:
+                  sys.exit(f"The zip needs exactly one image named {name}")
+              return np.array(ImageOps.exif_transpose(Image.open(hits[0])).convert("RGB"))
+
+          def make_mask(orig, marked):
+              h, w = orig.shape[:2]
+              mh, mw = marked.shape[:2]
+              if abs(mw / mh - w / h) > 0.02:
+                  sys.exit("Images 0 and 1 have different shapes (was 1 cropped or screenshotted?)")
+              marked = cv2.resize(marked, (w, h), interpolation=cv2.INTER_AREA)
+              a, b = orig.astype(np.int16), marked.astype(np.int16)
+              redness = lambda x: x[..., 0] - (x[..., 1] + x[..., 2]) // 2
+              m = ((redness(b) - redness(a) > 25) & (np.abs(b - a).max(axis=2) > 25)).astype(np.uint8) * 255
+              m = cv2.morphologyEx(m, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
+              m = cv2.morphologyEx(m, cv2.MORPH_CLOSE, np.ones((9, 9), np.uint8))
+              share = (m > 0).mean()
+              if share == 0:
+                  sys.exit("No red scribble found in image 1")
+              if share > 0.6:
+                  sys.exit("Over 60% looks scribbled - are 0 and 1 the same photo?")
+              print(f"Mask covers {share:.1%} of the image")
+              return m
+
+          def inpaint(model, orig, mask, size, grow):
+              import torch
+              if grow:
+                  k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * grow + 1, 2 * grow + 1))
+                  mask = cv2.dilate(mask, k)
+              H, W = mask.shape
+              ys, xs = np.nonzero(mask)
+              x0, x1, y0, y1 = xs.min(), xs.max() + 1, ys.min(), ys.max() + 1
+              pad = max(256, x1 - x0, y1 - y0)  # surrounding context for the model
+              x0, y0 = max(0, x0 - pad), max(0, y0 - pad)
+              x1, y1 = min(W, x1 + pad), min(H, y1 + pad)
+              img, m = orig[y0:y1, x0:x1], mask[y0:y1, x0:x1]
+              ch, cw = m.shape
+
+              small, sm = img, m
+              if max(ch, cw) > size:
+                  s = size / max(ch, cw)
+                  dim = (max(1, round(cw * s)), max(1, round(ch * s)))
+                  small = cv2.resize(img, dim, interpolation=cv2.INTER_AREA)
+                  sm = (cv2.resize(m, dim, interpolation=cv2.INTER_LINEAR) > 0).astype(np.uint8) * 255
+              sh, sw = sm.shape
+              side = (max(sh, sw) + 63) // 64 * 64
+              small = cv2.copyMakeBorder(small, 0, side - sh, 0, side - sw, cv2.BORDER_REFLECT)
+              sm = cv2.copyMakeBorder(sm, 0, side - sh, 0, side - sw, cv2.BORDER_REFLECT)
+
+              ti = torch.from_numpy(small.copy()).permute(2, 0, 1)[None].float() / 255
+              tm = (torch.from_numpy(sm.copy())[None, None].float() / 255 >= 0.5).float()
+              with torch.no_grad():
+                  out = model(ti * (1 - tm), tm)
+              out = (out[0].permute(1, 2, 0).numpy() * 255).round().clip(0, 255).astype(np.uint8)
+              out = out[:sh, :sw]
+              if (sh, sw) != (ch, cw):
+                  out = cv2.resize(out, (cw, ch), interpolation=cv2.INTER_LINEAR)
+
+              result = orig.copy()
+              region = result[y0:y1, x0:x1]
+              region[m > 0] = out[m > 0]  # everything outside the mask stays untouched
+              return result
+
+          def main():
+              from lamapkg.lama import load_lama_mpe
+              folder, outdir, name = sys.argv[1], sys.argv[2], os.environ["MODEL"]
+              orig = load(folder, "0")
+              mask = make_mask(orig, load(folder, "1"))
+              model = load_lama_mpe(os.environ["CKPT"], device="cpu", use_mpe=False, large_arch=True)
+              Image.fromarray(mask).save(os.path.join(outdir, "mask_used.png"))
+              for i, (size, grow) in enumerate(VARIANTS[: int(os.environ["VERSIONS"])], 1):
+                  result = inpaint(model, orig, mask, size, grow)
+                  Image.fromarray(result).save(os.path.join(outdir, f"{name}_v{i}.png"))
+                  print(f"Version {i} done (size {size}, mask grow {grow})", flush=True)
+
+          if __name__ == "__main__":
+              main()
+          PY
+          python "$RUNNER_TEMP/code/inpaint.py" "$RUNNER_TEMP/in" "$RUNNER_TEMP/out"
+
+      - name: Lock output
+        env:
+          ZIP_PASSWORD: ${{ secrets.ZIP_PASSWORD }}
+        run: 7z a -tzip -mem=AES256 -p"$ZIP_PASSWORD" edited.zip "$RUNNER_TEMP"/out/* >/dev/null
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: inpainted-image
+          path: edited.zip
+          if-no-files-found: error
