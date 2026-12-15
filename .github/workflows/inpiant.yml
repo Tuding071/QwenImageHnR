@@ -9,41 +9,22 @@ on:
         options:
           - lama_large_512px
           - big-lama
-          - lama_mpe
-          - aot
-          - patchmatch
-          - flux2-klein
-          - qwen-image-2.1
-          - all-fast
+          - mat
+          - zits
           - all
         default: lama_large_512px
       versions:
         description: How many versions (1-100)
         type: string
         default: '1'
-      flux_resolution:
-        description: flux2-klein working size (smaller = faster on CPU)
+      upscale:
+        description: Upscale first (Real-ESRGAN general x4), then inpaint
         type: choice
         options:
-          - '512'
-          - '768'
-          - '1024'
-        default: '768'
-      flux_steps:
-        description: flux2-klein steps (the app uses 8, the model is made for 4)
-        type: choice
-        options:
-          - '4'
-          - '6'
-          - '8'
-        default: '8'
-      flux_precision:
-        description: flux2-klein number format (fp32 is usually much faster on CPU)
-        type: choice
-        options:
-          - fp32
-          - bf16
-        default: fp32
+          - x4-shrink-back
+          - x4-keep-big
+          - 'off'
+        default: x4-shrink-back
 
 jobs:
   inpaint:
@@ -52,13 +33,7 @@ jobs:
     env:
       MODEL: ${{ inputs.model }}
       VERSIONS: ${{ inputs.versions }}
-      NEED_PM: ${{ contains(fromJSON('["patchmatch","all-fast","all"]'), inputs.model) }}
-      NEED_FLUX: ${{ contains(fromJSON('["flux2-klein","all"]'), inputs.model) }}
-      NEED_QWEN: ${{ contains(fromJSON('["qwen-image-2.1","all"]'), inputs.model) }}
-      NEED_SD: ${{ contains(fromJSON('["qwen-image-2.1","all"]'), inputs.model) }}
-      FLUX_RES: ${{ inputs.flux_resolution }}
-      FLUX_STEPS: ${{ inputs.flux_steps }}
-      FLUX_PRECISION: ${{ inputs.flux_precision }}
+      UPSCALE: ${{ inputs.upscale }}
     steps:
       - uses: actions/checkout@v4
 
@@ -69,14 +44,9 @@ jobs:
           [[ "$VERSIONS" =~ ^([1-9]|[1-9][0-9]|100)$ ]] || { echo "Versions must be 1-100"; exit 1; }
           [ -n "$ZIP_PASSWORD" ] || { echo "Add the ZIP_PASSWORD secret"; exit 1; }
           shopt -s nullglob nocaseglob
-          DESC=(description.zip)
-          IMGZ=()
-          for z in *.zip; do [[ "${z,,}" == description.zip ]] || IMGZ+=("$z"); done
-          [ ${#IMGZ[@]} -eq 1 ] || { echo "Put exactly one image zip (plus optional description.zip) in the repo root"; exit 1; }
+          IMGZ=(*.zip)
+          [ ${#IMGZ[@]} -eq 1 ] || { echo "Put exactly one image zip in the repo root"; exit 1; }
           7z e -y -p"$ZIP_PASSWORD" -o"$RUNNER_TEMP/in" "${IMGZ[0]}" >/dev/null 2>&1 || { echo "Image zip failed (wrong password?)"; exit 1; }
-          if [ ${#DESC[@]} -eq 1 ]; then
-            7z e -y -p"$ZIP_PASSWORD" -o"$RUNNER_TEMP/desc" "${DESC[0]}" >/dev/null 2>&1 || { echo "description.zip failed (wrong password?)"; exit 1; }
-          fi
 
       - uses: actions/setup-python@v5
         with:
@@ -85,95 +55,49 @@ jobs:
       - name: Install packages
         run: |
           pip install -q torch --index-url https://download.pytorch.org/whl/cpu
-          pip install -q numpy pillow opencv-python-headless termcolor einops
-          if [ "$NEED_FLUX" = true ]; then
-            pip install -q diffusers transformers accelerate safetensors gguf huggingface_hub sentencepiece
-          fi
+          pip install -q numpy pillow opencv-python-headless termcolor einops loguru pydantic
 
-      - name: Free disk space
-        if: env.NEED_SD == 'true'
-        run: sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /opt/hostedtoolcache/CodeQL
-
-      - name: Cache small models
+      - name: Cache models
         uses: actions/cache@v4
         with:
           path: ~/models
-          key: inpaint-${{ inputs.model }}-v3
+          key: inpaint-${{ inputs.model }}-${{ inputs.upscale == 'off' && 'plain' || 'esr' }}-v4
 
-      - name: Get models and BallonsTranslator-vibe
+      - name: Get models and code
         run: |
-          mkdir -p ~/models/fork "$RUNNER_TEMP/code"
-          if [[ "$MODEL" == big-lama || "$MODEL" == all || "$MODEL" == all-fast ]] && [ ! -f ~/models/big-lama.pt ]; then
-            curl -fL --retry 5 -o ~/models/big-lama.pt.part https://huggingface.co/okaris/simple-lama/resolve/main/big-lama.pt \
-              && mv ~/models/big-lama.pt.part ~/models/big-lama.pt || echo "::warning::big-lama download failed"
+          mkdir -p ~/models/fork ~/models/esrgan "$RUNNER_TEMP/code"
+          get() { [ -f "$2" ] || { curl -fL --retry 5 -o "$2.part" "$1" && mv "$2.part" "$2"; } || echo "::warning::download failed: $1"; }
+          if [[ "$MODEL" == big-lama || "$MODEL" == all ]]; then
+            get https://huggingface.co/okaris/simple-lama/resolve/main/big-lama.pt ~/models/big-lama.pt
           fi
-          # the app's own inpainting code (GPL-3.0), pinned to one commit; its models are fetched on first use
-          BV="$RUNNER_TEMP/bv"
-          git init -q "$BV" && cd "$BV"
-          git remote add origin https://github.com/CoSciBlog/BallonsTranslator-vibe
-          git fetch -q --depth 1 origin 4446aade078da473c9b4222d092b83ab820d72ba
-          git checkout -q FETCH_HEAD
-          ln -s ~/models/fork "$BV/data/models"
-          echo "BV_DIR=$BV" >> "$GITHUB_ENV"
-          if [ "$FLUX_PRECISION" = fp32 ]; then
-            # the app hard-codes bf16, which is very slow on CPUs without native bf16
-            sed -i '/^class Flux2Klein/,$ s/torch\.bfloat16/torch.float32/g' "$BV/modules/inpaint/base.py"
-            grep -c 'torch.float32' "$BV/modules/inpaint/base.py"
+          if [ "$UPSCALE" != off ]; then
+            R=https://github.com/xinntao/Real-ESRGAN/releases/download/v0.2.5.0
+            get $R/realesr-general-x4v3.pth ~/models/esrgan/realesr-general-x4v3.pth
+            get $R/realesr-general-wdn-x4v3.pth ~/models/esrgan/realesr-general-wdn-x4v3.pth
           fi
-
-      - name: Build PatchMatch
-        if: env.NEED_PM == 'true'
-        continue-on-error: true
-        run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq libopencv-dev pkg-config
-          git clone -q https://github.com/vacancy/PyPatchMatch "$RUNNER_TEMP/pm"
-          cd "$RUNNER_TEMP/pm"
-          git checkout -q ee63e2a10338c52ce5479368122cc0367c28e59c
-          sed -i 's/ opencv)/ opencv4)/g' Makefile
-          make
-          cp patch_match.py libpatchmatch.so Makefile travis.sh "$RUNNER_TEMP/code/"
-          cp -r csrc "$RUNNER_TEMP/code/"
-
-      - name: CPU type (for the cache key)
-        if: env.NEED_SD == 'true'
-        id: cpu
-        run: echo "id=$(grep -m1 '^flags' /proc/cpuinfo | sha256sum | cut -c1-12)" >> "$GITHUB_OUTPUT"
-
-      - name: Cache sd-cli
-        if: env.NEED_SD == 'true'
-        id: sdcache
-        uses: actions/cache@v4
-        with:
-          path: ~/sdbin
-          key: sd-cli-${{ runner.os }}-${{ steps.cpu.outputs.id }}-v1
-
-      - name: Build stable-diffusion.cpp
-        if: env.NEED_SD == 'true' && steps.sdcache.outputs.cache-hit != 'true'
-        continue-on-error: true
-        run: |
-          git clone --depth 1 --recursive --shallow-submodules https://github.com/leejet/stable-diffusion.cpp "$RUNNER_TEMP/sd"
-          cmake -S "$RUNNER_TEMP/sd" -B "$RUNNER_TEMP/sd/build" -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF
-          cmake --build "$RUNNER_TEMP/sd/build" --target sd-cli -j"$(nproc)"
-          mkdir -p ~/sdbin
-          cp "$(find "$RUNNER_TEMP/sd/build" -type f -name sd-cli | head -n1)" ~/sdbin/
-
-      - name: Download Qwen Image 2.1 (about 11 GB)
-        if: env.NEED_QWEN == 'true'
-        continue-on-error: true
-        run: |
-          mkdir -p "$RUNNER_TEMP/qwen" && cd "$RUNNER_TEMP/qwen"
-          HF=https://huggingface.co
-          get() { curl -fL --retry 5 -o "$1" "$2"; }
-          get dit.gguf $HF/unsloth/Qwen-Image-2.1-GGUF/resolve/main/qwen-image-2.1-Q4_K_M.gguf
-          get llm.gguf $HF/unsloth/Qwen3-VL-8B-Instruct-GGUF/resolve/main/Qwen3-VL-8B-Instruct-UD-Q4_K_XL.gguf
-          get mmproj.gguf $HF/Qwen/Qwen3-VL-8B-Instruct-GGUF/resolve/main/mmproj-Qwen3VL-8B-Instruct-F16.gguf
-          get vae.safetensors $HF/unsloth/Qwen-Image-2.1-FP8/resolve/main/vae/qwen_image_2.1_vae_bf16.safetensors
+          if [[ "$MODEL" == lama_large_512px || "$MODEL" == all ]]; then
+            # the app's own inpainting code (GPL-3.0), pinned to one commit; its model is fetched on first use
+            BV="$RUNNER_TEMP/bv"
+            git init -q "$BV" && cd "$BV"
+            git remote add origin https://github.com/CoSciBlog/BallonsTranslator-vibe
+            git fetch -q --depth 1 origin 4446aade078da473c9b4222d092b83ab820d72ba
+            git checkout -q FETCH_HEAD
+            ln -s ~/models/fork "$BV/data/models"
+            echo "BV_DIR=$BV" >> "$GITHUB_ENV"
+          fi
+          if [[ "$MODEL" == mat || "$MODEL" == zits || "$MODEL" == all ]]; then
+            # IOPaint (Apache-2.0) has the MAT and ZITS code; pinned to one commit
+            IOP="$RUNNER_TEMP/iopaint"
+            git init -q "$IOP" && cd "$IOP"
+            git remote add origin https://github.com/Sanster/IOPaint
+            git fetch -q --depth 1 origin 61a759fb3f332bacdce8b2813f4837495c9b86e0
+            git checkout -q FETCH_HEAD
+            echo "IOP_DIR=$IOP" >> "$GITHUB_ENV"
+          fi
 
       - name: Inpaint
         run: |
           mkdir "$RUNNER_TEMP/out"
-          export QWEN_DIR="$RUNNER_TEMP/qwen"
           cat > "$RUNNER_TEMP/code/inpaint.py" <<'PY'
           import glob, os, sys
           import cv2
@@ -186,6 +110,7 @@ jobs:
           _rest = [(s, g) for s in (1536, 1024, 768, 2048, 512, 1280, 896, 640, 1792, 384)
                    for g in (4, 12, 20, 0, 8, 2, 6, 10, 16, 24) if (s, g) not in _first]
           VARIANTS = (_first + _rest)[:100]
+          CTX_UP = 128  # context kept around the mark, in original pixels, when upscaling
 
           IMG_EXT = (".png", ".jpg", ".jpeg", ".webp", ".bmp")
           # marker colors GreyMark can paint with
@@ -269,10 +194,88 @@ jobs:
           def to_image(t, h, w):
               return t.round().clip(0, 255).astype(np.uint8)[:h, :w]
 
-          # Each loader returns fill(crop, crop_mask, version) -> filled crop of the same size
-          FORK = ("lama_large_512px", "lama_mpe", "aot", "flux2-klein")
+          # ---------- Real-ESRGAN general (realesr-general-x4v3) ----------
+          # Same network as xinntao/Real-ESRGAN (BSD-3-Clause), copied so the workflow needs no basicsr install.
+          SCALE = 4
+          DENOISE = 0.5  # the same default as Real-ESRGAN's own script (blends the two general weights)
+          _esr = {}
+
+          def esrgan():
+              if "net" not in _esr:
+                  import torch
+                  from torch import nn
+                  import torch.nn.functional as F
+
+                  class SRVGGNetCompact(nn.Module):
+                      def __init__(self, num_in_ch=3, num_out_ch=3, num_feat=64, num_conv=16, upscale=4):
+                          super().__init__()
+                          self.upscale = upscale
+                          self.body = nn.ModuleList()
+                          self.body.append(nn.Conv2d(num_in_ch, num_feat, 3, 1, 1))
+                          self.body.append(nn.PReLU(num_parameters=num_feat))
+                          for _ in range(num_conv):
+                              self.body.append(nn.Conv2d(num_feat, num_feat, 3, 1, 1))
+                              self.body.append(nn.PReLU(num_parameters=num_feat))
+                          self.body.append(nn.Conv2d(num_feat, num_out_ch * upscale * upscale, 3, 1, 1))
+                          self.upsampler = nn.PixelShuffle(upscale)
+
+                      def forward(self, x):
+                          out = x
+                          for layer in self.body:
+                              out = layer(out)
+                          out = self.upsampler(out)
+                          return out + F.interpolate(x, scale_factor=self.upscale, mode="nearest")
+
+                  d = os.path.expanduser("~/models/esrgan")
+                  def weights(p):
+                      w = torch.load(p, map_location="cpu", weights_only=True)
+                      return w["params_ema"] if "params_ema" in w else w["params"]
+                  main = weights(f"{d}/realesr-general-x4v3.pth")
+                  wdn = f"{d}/realesr-general-wdn-x4v3.pth"
+                  if os.path.exists(wdn):
+                      other = weights(wdn)
+                      main = {k: DENOISE * main[k] + (1 - DENOISE) * other[k] for k in main}
+                  net = SRVGGNetCompact(num_conv=32, upscale=SCALE)
+                  net.load_state_dict(main, strict=True)
+                  net.eval()
+                  torch.set_num_threads(os.cpu_count() or 2)
+                  _esr["net"] = net
+              return _esr["net"]
+
+          def tiled(run, img, tile=256, pad=24):
+              """img (h, w, 3) uint8 -> (4h, 4w, 3). `run` upscales one padded tile; tiles overlap so no seams show."""
+              import time
+              t0 = time.time()
+              h, w = img.shape[:2]
+              p = cv2.copyMakeBorder(img, pad, pad, pad, pad, cv2.BORDER_REFLECT)
+              out = np.zeros((h * SCALE, w * SCALE, 3), np.uint8)
+              total = ((h + tile - 1) // tile) * ((w + tile - 1) // tile)
+              n = 0
+              for y in range(0, h, tile):
+                  for x in range(0, w, tile):
+                      y1, x1 = min(h, y + tile), min(w, x + tile)
+                      o = run(np.ascontiguousarray(p[y:y1 + 2 * pad, x:x1 + 2 * pad]))
+                      o = o[pad * SCALE: pad * SCALE + (y1 - y) * SCALE, pad * SCALE: pad * SCALE + (x1 - x) * SCALE]
+                      out[y * SCALE: y1 * SCALE, x * SCALE: x1 * SCALE] = o
+                      n += 1
+                      if n % 20 == 0 or n == total:
+                          print(f"  upscaling {n}/{total} tiles", flush=True)
+              print(f"Upscaled {w}x{h} -> {w * SCALE}x{h * SCALE} in {time.time() - t0:.0f}s", flush=True)
+              return out
+
+          def upscale(img):
+              import torch
+              net = esrgan()
+              def run(tile):
+                  t = torch.from_numpy(tile).permute(2, 0, 1)[None].float() / 255
+                  with torch.no_grad():
+                      return net(t)[0].permute(1, 2, 0).clamp(0, 1).mul(255).round().byte().numpy()
+              return tiled(run, img)
+
+          # ---------- inpainting models: each loader returns fill(crop, crop_mask, version) -> filled crop ----------
           FORK_CFG = {}
           _fb = {}
+          _iop = {}
 
           def fork_module():
               # BallonsTranslator-vibe's own inpainters, without its GUI/OCR/translator parts
@@ -317,21 +320,14 @@ jobs:
                   if not ok():
                       raise RuntimeError("checksum mismatch for " + dest)
 
-          def load_fork(name):
+          def load_lama_large():
               fb = fork_module()
-              cls = fb.INPAINTERS.module_dict[name]
+              cls = fb.INPAINTERS.module_dict["lama_large_512px"]
               fetch_files(cls)
               inp = cls()
               inp._load_model()
               def fill(img, mask, version):
-                  size = int(FORK_CFG["size"])
-                  if name == "flux2-klein":
-                      import torch
-                      inp.params["max_resolution"]["value"] = size
-                      inp.params["step"]["value"] = int(os.environ.get("FLUX_STEPS") or 8)
-                      torch.manual_seed(41 + version)  # versions differ by seed
-                  else:
-                      inp.inpaint_size = size
+                  inp.inpaint_size = int(FORK_CFG["size"])
                   out = inp._inpaint(np.ascontiguousarray(img), np.ascontiguousarray(mask))
                   return np.asarray(out).clip(0, 255).astype(np.uint8)
               return fill
@@ -346,117 +342,141 @@ jobs:
                   return to_image(out[0].permute(1, 2, 0).numpy() * 255, *mask.shape)
               return fill
 
-          def load_patchmatch():
-              import patch_match
+          def iopaint_module(name):
+              # IOPaint's MAT / ZITS code, imported without the rest of IOPaint (its Stable Diffusion parts need diffusers)
+              if "m" not in _iop:
+                  import types
+                  base = os.path.join(os.environ["IOP_DIR"], "iopaint")
+                  for n, p in (("iopaint", base), ("iopaint.model", os.path.join(base, "model"))):
+                      m = types.ModuleType(n)
+                      m.__path__ = [p]
+                      sys.modules[n] = m
+                  dm = types.ModuleType("diffusers")
+                  dm.__getattr__ = lambda attr: type(attr, (), {})
+                  sys.modules["diffusers"] = dm
+                  _iop["m"] = True
+              import importlib
+              return importlib.import_module("iopaint.model." + name)
+
+          def load_iopaint(name):
+              mod = iopaint_module(name)
+              from iopaint.schema import InpaintRequest
+              cfg = InpaintRequest()
+              model = (mod.MAT if name == "mat" else mod.ZITS)("cpu")
               def fill(img, mask, version):
-                  patch_match.set_random_seed(version)
-                  hole = (mask > 0).astype(np.uint8)[..., None]
-                  return patch_match.inpaint(img.copy(), np.ascontiguousarray(hole), patch_size=9)
+                  out = model._pad_forward(np.ascontiguousarray(img), np.ascontiguousarray(mask), cfg)  # BGR
+                  return np.clip(out, 0, 255).astype(np.uint8)[:, :, ::-1]
               return fill
 
-          def load_sd(kind):
-              import subprocess
-              txts = sorted(glob.glob(os.path.join(os.environ["RUNNER_TEMP"], "desc", "**", "*.txt"), recursive=True))
-              if not txts:
-                  raise RuntimeError("needs description.zip with a .txt file inside")
-              prompt = open(txts[0], encoding="utf-8").read().strip()
-              if not prompt:
-                  raise RuntimeError("the description is empty")
-              m = os.environ["QWEN_DIR" if kind == "qwen" else "FLUX_DIR"]
-              work = os.path.join(os.environ["RUNNER_TEMP"], "sd_" + kind)
-              os.makedirs(work, exist_ok=True)
-              def fill(img, mask, version):
-                  h, w = mask.shape
-                  W, H = max(256, round(w / 32) * 32), max(256, round(h / 32) * 32)
-                  ref_path, out_path = os.path.join(work, "ref.png"), os.path.join(work, "out.png")
-                  # clean crop, no paint on it - the description says what to change
-                  Image.fromarray(cv2.resize(img, (W, H), interpolation=cv2.INTER_CUBIC)).save(ref_path)
-                  cmd = [os.path.expanduser("~/sdbin/sd-cli"),
-                         "--diffusion-model", f"{m}/dit.gguf", "--llm", f"{m}/llm.gguf", "--vae", f"{m}/vae.safetensors",
-                         "-r", ref_path, "-p", prompt, "-W", str(W), "-H", str(H)]
-                  if kind == "qwen":
-                      cmd += ["--llm_vision", f"{m}/mmproj.gguf", "--steps", "20", "--cfg-scale", "6.0"]
-                  else:
-                      cmd += ["--steps", "4", "--cfg-scale", "1.0"]
-                  cmd += ["--sampling-method", "euler", "--diffusion-fa", "--mmap", "-s", str(41 + version), "-o", out_path]
-                  subprocess.run(cmd, check=True)
-                  out = np.array(Image.open(out_path).convert("RGB"))
-                  return cv2.resize(out, (w, h), interpolation=cv2.INTER_AREA)
-              return fill
+          # ---------- cropping, filling, pasting ----------
+          def grow_mask(mask, grow):
+              if not grow:
+                  return mask
+              k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * grow + 1, 2 * grow + 1))
+              return cv2.dilate(mask, k)
 
-          def inpaint(fill, orig, mask, size, grow, version, window=0):
-              if grow:
-                  k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * grow + 1, 2 * grow + 1))
-                  mask = cv2.dilate(mask, k)
+          def fill_crop(fill, img, mask, size, version, ctx, align):
+              """Crop around the mask (with surrounding context), fill it, return (filled crop, crop mask, box).
+              The box is aligned to multiples of `align` so it can be shrunk back exactly."""
               H, W = mask.shape
               ys, xs = np.nonzero(mask)
               x0, x1, y0, y1 = xs.min(), xs.max() + 1, ys.min(), ys.max() + 1
-              if window:
-                  # a window the size of the model's working size, centered on the mark: the fill is
-                  # generated at the photo's real resolution (no shrink and stretch = no blur)
-                  side = max(window, max(x1 - x0, y1 - y0) + 128)
-                  cx, cy = (x0 + x1) // 2, (y0 + y1) // 2
-                  x0 = min(max(0, cx - side // 2), max(0, W - side)); x1 = min(W, x0 + side)
-                  y0 = min(max(0, cy - side // 2), max(0, H - side)); y1 = min(H, y0 + side)
-              else:
-                  pad = max(256, x1 - x0, y1 - y0)  # surrounding context for the model
-                  x0, y0 = max(0, x0 - pad), max(0, y0 - pad)
-                  x1, y1 = min(W, x1 + pad), min(H, y1 + pad)
-              img, m = orig[y0:y1, x0:x1], mask[y0:y1, x0:x1]
+              pad = max(ctx, x1 - x0, y1 - y0)
+              x0, y0 = max(0, x0 - pad), max(0, y0 - pad)
+              x1, y1 = min(W, x1 + pad), min(H, y1 + pad)
+              x0, y0 = x0 // align * align, y0 // align * align
+              x1, y1 = min(W, -(-x1 // align) * align), min(H, -(-y1 // align) * align)
+              c, m = img[y0:y1, x0:x1], mask[y0:y1, x0:x1]
               ch, cw = m.shape
-
-              small, sm = img, m
+              small, sm = c, m
               if size and max(ch, cw) > size:
                   s = size / max(ch, cw)
                   dim = (max(1, round(cw * s)), max(1, round(ch * s)))
-                  small = cv2.resize(img, dim, interpolation=cv2.INTER_AREA)
+                  small = cv2.resize(c, dim, interpolation=cv2.INTER_AREA)
                   sm = (cv2.resize(m, dim, interpolation=cv2.INTER_LINEAR) > 0).astype(np.uint8) * 255
               out = fill(small, sm, version)
               if out.shape[:2] != (ch, cw):
                   out = cv2.resize(out, (cw, ch), interpolation=cv2.INTER_LINEAR)
+              return out, m, (x0, y0, x1, y1)
 
-              result = orig.copy()
-              region = result[y0:y1, x0:x1]
-              region[m > 0] = out[m > 0]  # everything outside the mask stays untouched
-              return result
+          NAMES = ["lama_large_512px", "big-lama", "mat", "zits"]
 
-          FAST = ["lama_large_512px", "big-lama", "lama_mpe", "aot", "patchmatch"]
-          SD = {"qwen-image-2.1": (768, 8)}  # (crop size, mask grow); versions differ by seed
+          def model_sizes(name, size):
+              # processing size per model: MAT is made for 512 px, ZITS gets slow above about 1000 px
+              if name == "mat":
+                  return max(256, min(512, size // 3))
+              if name == "zits":
+                  return min(size, 1024)
+              return size
+
+          def save(path, rgb):
+              cv2.imwrite(path, cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR), [cv2.IMWRITE_PNG_COMPRESSION, 3])
 
           def main():
-              folder, outdir, choice = sys.argv[1], sys.argv[2], os.environ["MODEL"]
-              names = {"all-fast": FAST, "all": FAST + ["flux2-klein"] + list(SD)}.get(choice, [choice])
+              folder, outdir, choice, mode = sys.argv[1], sys.argv[2], os.environ["MODEL"], os.environ["UPSCALE"]
+              names = NAMES if choice == "all" else [choice]
               models = os.path.expanduser("~/models")
+              os.environ.setdefault("TORCH_HOME", f"{models}/torch")  # MAT / ZITS download here, so it gets cached
               loaders = {
-                  "lama_large_512px": lambda: load_fork("lama_large_512px"),
-                  "lama_mpe": lambda: load_fork("lama_mpe"),
+                  "lama_large_512px": load_lama_large,
                   "big-lama": lambda: load_big_lama(f"{models}/big-lama.pt"),
-                  "aot": lambda: load_fork("aot"),
-                  "patchmatch": load_patchmatch,
-                  "flux2-klein": lambda: load_fork("flux2-klein"),
-                  "qwen-image-2.1": lambda: load_sd("qwen"),
+                  "mat": lambda: load_iopaint("mat"),
+                  "zits": lambda: load_iopaint("zits"),
               }
+              n_versions = int(os.environ["VERSIONS"])
+              variants = VARIANTS[:n_versions]
               o_path, m_path = find_pair(folder)
               orig = load_path(o_path)
-              mask = make_mask(orig, load_path(m_path))
-              Image.fromarray(mask).save(os.path.join(outdir, "mask_used.png"))
+              mask_o = make_mask(orig, load_path(m_path))
+              Image.fromarray(mask_o).save(os.path.join(outdir, "mask_used.png"))
+              H, W = mask_o.shape
+
+              # ---- the working image: 0 upscaled (or not) ----
+              S, rx0, ry0 = 1, 0, 0
+              work, mask_w = orig, mask_o
+              if mode == "x4-keep-big":
+                  S = SCALE
+                  work = upscale(orig)
+                  mask_w = (cv2.resize(mask_o, (W * S, H * S), interpolation=cv2.INTER_LINEAR) > 127).astype(np.uint8) * 255
+              elif mode == "x4-shrink-back":
+                  # only the area around the mark needs upscaling: everything else stays the original, pixel for pixel
+                  S = SCALE
+                  ys, xs = np.nonzero(mask_o)
+                  gmax = max(g for _, g in variants)
+                  bx0, bx1, by0, by1 = xs.min(), xs.max() + 1, ys.min(), ys.max() + 1
+                  reach = gmax + max(CTX_UP, (bx1 - bx0) + 2 * gmax, (by1 - by0) + 2 * gmax)
+                  rx0, ry0 = max(0, bx0 - reach), max(0, by0 - reach)
+                  rx1, ry1 = min(W, bx1 + reach), min(H, by1 + reach)
+                  work = upscale(orig[ry0:ry1, rx0:rx1])
+                  print(f"Upscaled only the area around the mark ({rx1 - rx0}x{ry1 - ry0} px)", flush=True)
+              ctx = CTX_UP * S if S > 1 else 256
+
               done, failed = 0, []
               for name in names:
                   try:
                       fill = loaders[name]()
-                      for i, (size, grow) in enumerate(VARIANTS[: int(os.environ["VERSIONS"])], 1):
-                          window = 0
-                          if name in SD:
-                              size, grow = SD[name]
-                          if name in FORK:
-                              if name == "flux2-klein":
-                                  size, grow = int(os.environ.get("FLUX_RES") or 768), 8
-                              FORK_CFG["size"] = size
-                              if name == "flux2-klein":
-                                  window = size
-                              size = 0  # the app's own code does the resizing
-                          result = inpaint(fill, orig, mask, size, grow, i, window)
-                          Image.fromarray(result).save(os.path.join(outdir, f"{name}_v{i}.png"))
+                      for i, (size, grow) in enumerate(variants, 1):
+                          size = model_sizes(name, size)
+                          if name == "lama_large_512px":
+                              FORK_CFG["size"] = size  # the app's own code does the resizing
+                              size = 0
+                          if mode == "x4-shrink-back":
+                              mg = grow_mask(mask_o, grow)[ry0:ry0 + work.shape[0] // S, rx0:rx0 + work.shape[1] // S]
+                              mw = cv2.resize(mg, (work.shape[1], work.shape[0]), interpolation=cv2.INTER_NEAREST)
+                              out, m, (x0, y0, x1, y1) = fill_crop(fill, work, mw, size, i, ctx, S)
+                              small = cv2.resize(out, ((x1 - x0) // S, (y1 - y0) // S), interpolation=cv2.INTER_AREA)
+                              sx0, sy0 = rx0 + x0 // S, ry0 + y0 // S
+                              ms = mg[y0 // S: y1 // S, x0 // S: x1 // S] > 0
+                              result = orig.copy()
+                              region = result[sy0: sy0 + small.shape[0], sx0: sx0 + small.shape[1]]
+                              region[ms] = small[ms]
+                          else:
+                              mw = grow_mask(mask_w, grow * S)
+                              out, m, (x0, y0, x1, y1) = fill_crop(fill, work, mw, size, i, ctx, 1)
+                              result = work.copy()
+                              region = result[y0:y1, x0:x1]
+                              region[m > 0] = out[m > 0]  # everything outside the mask stays untouched
+                          save(os.path.join(outdir, f"{name}_v{i}.png"), result)
                           done += 1
                           print(f"{name} version {i} done", flush=True)
                   except Exception as e:
