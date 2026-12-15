@@ -1,4 +1,4 @@
-name: Inpaint 2 test
+name: Inpain t2 test
 
 on:
   workflow_dispatch:
