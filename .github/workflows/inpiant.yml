@@ -11,29 +11,47 @@ on:
           - big-lama
           - mat
           - zits
+          - powerpaint
           - all
         default: lama_large_512px
       versions:
-        description: How many versions (1-100)
+        description: How many versions (1-100), each one runs on its own runner
         type: string
         default: '1'
-      upscale:
-        description: Upscale first (Real-ESRGAN general x4), then inpaint
+      powerpaint_steps:
+        description: PowerPaint steps (more = slower, usually cleaner)
         type: choice
         options:
-          - x4-shrink-back
-          - x4-keep-big
-          - 'off'
-        default: x4-shrink-back
+          - '15'
+          - '20'
+          - '30'
+        default: '20'
 
 jobs:
-  inpaint:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.m.outputs.matrix }}
+    steps:
+      - id: m
+        env:
+          VERSIONS: ${{ inputs.versions }}
+        run: |
+          [[ "$VERSIONS" =~ ^([1-9]|[1-9][0-9]|100)$ ]] || { echo "Versions must be 1-100"; exit 1; }
+          echo "matrix={\"v\":[$(seq -s, 1 "$VERSIONS")]}" >> "$GITHUB_OUTPUT"
+
+  run:
+    needs: plan
     runs-on: ubuntu-latest
     timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
     env:
       MODEL: ${{ inputs.model }}
-      VERSIONS: ${{ inputs.versions }}
-      UPSCALE: ${{ inputs.upscale }}
+      VERSION: ${{ matrix.v }}
+      PP_STEPS: ${{ inputs.powerpaint_steps }}
+      NEED_IOP: ${{ contains(fromJSON('["mat","zits","powerpaint","all"]'), inputs.model) }}
     steps:
       - uses: actions/checkout@v4
 
@@ -41,7 +59,6 @@ jobs:
         env:
           ZIP_PASSWORD: ${{ secrets.ZIP_PASSWORD }}
         run: |
-          [[ "$VERSIONS" =~ ^([1-9]|[1-9][0-9]|100)$ ]] || { echo "Versions must be 1-100"; exit 1; }
           [ -n "$ZIP_PASSWORD" ] || { echo "Add the ZIP_PASSWORD secret"; exit 1; }
           shopt -s nullglob nocaseglob
           IMGZ=(*.zip)
@@ -49,31 +66,48 @@ jobs:
           7z e -y -p"$ZIP_PASSWORD" -o"$RUNNER_TEMP/in" "${IMGZ[0]}" >/dev/null 2>&1 || { echo "Image zip failed (wrong password?)"; exit 1; }
 
       - uses: actions/setup-python@v5
+        id: py
         with:
-          python-version: '3.12'
+          python-version: '3.11'
+
+      # The whole Python environment is cached, so only the first run installs anything
+      - name: Cache Python environment
+        id: venv
+        uses: actions/cache@v4
+        with:
+          path: ~/venv
+          key: inpaint-venv-${{ runner.os }}-${{ steps.py.outputs.python-version }}-${{ env.NEED_IOP }}-v1
 
       - name: Install packages
+        if: steps.venv.outputs.cache-hit != 'true'
         run: |
-          pip install -q torch --index-url https://download.pytorch.org/whl/cpu
-          pip install -q numpy pillow opencv-python-headless termcolor einops loguru pydantic
+          python -m venv ~/venv
+          . ~/venv/bin/activate
+          printf 'numpy<2\nopencv-python==4.10.0.84\nopencv-python-headless==4.10.0.84\n' > "$RUNNER_TEMP/c.txt"
+          pip install -q -c "$RUNNER_TEMP/c.txt" torch --index-url https://download.pytorch.org/whl/cpu
+          pip install -q -c "$RUNNER_TEMP/c.txt" numpy pillow termcolor einops
+          if [ "$NEED_IOP" = true ]; then
+            pip install -q -c "$RUNNER_TEMP/c.txt" iopaint==1.6.0
+            pip uninstall -y -q opencv-python
+          fi
+          pip install -q -c "$RUNNER_TEMP/c.txt" --force-reinstall --no-deps opencv-python-headless
+          python -c "import cv2, numpy, torch; print(cv2.__version__, numpy.__version__, torch.__version__)"
+
+      - name: Use the cached environment
+        run: echo "$HOME/venv/bin" >> "$GITHUB_PATH"
 
       - name: Cache models
         uses: actions/cache@v4
         with:
           path: ~/models
-          key: inpaint-${{ inputs.model }}-${{ inputs.upscale == 'off' && 'plain' || 'esr' }}-v4
+          key: inpaint-models-${{ inputs.model }}-v1
 
       - name: Get models and code
         run: |
-          mkdir -p ~/models/fork ~/models/esrgan "$RUNNER_TEMP/code"
+          mkdir -p ~/models/fork ~/models/iopaint "$RUNNER_TEMP/code"
           get() { [ -f "$2" ] || { curl -fL --retry 5 -o "$2.part" "$1" && mv "$2.part" "$2"; } || echo "::warning::download failed: $1"; }
           if [[ "$MODEL" == big-lama || "$MODEL" == all ]]; then
             get https://huggingface.co/okaris/simple-lama/resolve/main/big-lama.pt ~/models/big-lama.pt
-          fi
-          if [ "$UPSCALE" != off ]; then
-            R=https://github.com/xinntao/Real-ESRGAN/releases/download/v0.2.5.0
-            get $R/realesr-general-x4v3.pth ~/models/esrgan/realesr-general-x4v3.pth
-            get $R/realesr-general-wdn-x4v3.pth ~/models/esrgan/realesr-general-wdn-x4v3.pth
           fi
           if [[ "$MODEL" == lama_large_512px || "$MODEL" == all ]]; then
             # the app's own inpainting code (GPL-3.0), pinned to one commit; its model is fetched on first use
@@ -85,15 +119,12 @@ jobs:
             ln -s ~/models/fork "$BV/data/models"
             echo "BV_DIR=$BV" >> "$GITHUB_ENV"
           fi
-          if [[ "$MODEL" == mat || "$MODEL" == zits || "$MODEL" == all ]]; then
-            # IOPaint (Apache-2.0) has the MAT and ZITS code; pinned to one commit
-            IOP="$RUNNER_TEMP/iopaint"
-            git init -q "$IOP" && cd "$IOP"
-            git remote add origin https://github.com/Sanster/IOPaint
-            git fetch -q --depth 1 origin 61a759fb3f332bacdce8b2813f4837495c9b86e0
-            git checkout -q FETCH_HEAD
-            echo "IOP_DIR=$IOP" >> "$GITHUB_ENV"
-          fi
+          # IOPaint downloads its models into the cached folder (skipped when already there)
+          for m in mat zits powerpaint; do
+            [[ "$MODEL" == "$m" || "$MODEL" == all ]] || continue
+            name=$m; [ "$m" = powerpaint ] && name=Sanster/PowerPaint-V1-stable-diffusion-inpainting
+            iopaint download --model "$name" --model-dir ~/models/iopaint || echo "::warning::download failed: $name"
+          done
 
       - name: Inpaint
         run: |
@@ -110,7 +141,6 @@ jobs:
           _rest = [(s, g) for s in (1536, 1024, 768, 2048, 512, 1280, 896, 640, 1792, 384)
                    for g in (4, 12, 20, 0, 8, 2, 6, 10, 16, 24) if (s, g) not in _first]
           VARIANTS = (_first + _rest)[:100]
-          CTX_UP = 128  # context kept around the mark, in original pixels, when upscaling
 
           IMG_EXT = (".png", ".jpg", ".jpeg", ".webp", ".bmp")
           # marker colors GreyMark can paint with
@@ -194,84 +224,6 @@ jobs:
           def to_image(t, h, w):
               return t.round().clip(0, 255).astype(np.uint8)[:h, :w]
 
-          # ---------- Real-ESRGAN general (realesr-general-x4v3) ----------
-          # Same network as xinntao/Real-ESRGAN (BSD-3-Clause), copied so the workflow needs no basicsr install.
-          SCALE = 4
-          DENOISE = 0.5  # the same default as Real-ESRGAN's own script (blends the two general weights)
-          _esr = {}
-
-          def esrgan():
-              if "net" not in _esr:
-                  import torch
-                  from torch import nn
-                  import torch.nn.functional as F
-
-                  class SRVGGNetCompact(nn.Module):
-                      def __init__(self, num_in_ch=3, num_out_ch=3, num_feat=64, num_conv=16, upscale=4):
-                          super().__init__()
-                          self.upscale = upscale
-                          self.body = nn.ModuleList()
-                          self.body.append(nn.Conv2d(num_in_ch, num_feat, 3, 1, 1))
-                          self.body.append(nn.PReLU(num_parameters=num_feat))
-                          for _ in range(num_conv):
-                              self.body.append(nn.Conv2d(num_feat, num_feat, 3, 1, 1))
-                              self.body.append(nn.PReLU(num_parameters=num_feat))
-                          self.body.append(nn.Conv2d(num_feat, num_out_ch * upscale * upscale, 3, 1, 1))
-                          self.upsampler = nn.PixelShuffle(upscale)
-
-                      def forward(self, x):
-                          out = x
-                          for layer in self.body:
-                              out = layer(out)
-                          out = self.upsampler(out)
-                          return out + F.interpolate(x, scale_factor=self.upscale, mode="nearest")
-
-                  d = os.path.expanduser("~/models/esrgan")
-                  def weights(p):
-                      w = torch.load(p, map_location="cpu", weights_only=True)
-                      return w["params_ema"] if "params_ema" in w else w["params"]
-                  main = weights(f"{d}/realesr-general-x4v3.pth")
-                  wdn = f"{d}/realesr-general-wdn-x4v3.pth"
-                  if os.path.exists(wdn):
-                      other = weights(wdn)
-                      main = {k: DENOISE * main[k] + (1 - DENOISE) * other[k] for k in main}
-                  net = SRVGGNetCompact(num_conv=32, upscale=SCALE)
-                  net.load_state_dict(main, strict=True)
-                  net.eval()
-                  torch.set_num_threads(os.cpu_count() or 2)
-                  _esr["net"] = net
-              return _esr["net"]
-
-          def tiled(run, img, tile=256, pad=24):
-              """img (h, w, 3) uint8 -> (4h, 4w, 3). `run` upscales one padded tile; tiles overlap so no seams show."""
-              import time
-              t0 = time.time()
-              h, w = img.shape[:2]
-              p = cv2.copyMakeBorder(img, pad, pad, pad, pad, cv2.BORDER_REFLECT)
-              out = np.zeros((h * SCALE, w * SCALE, 3), np.uint8)
-              total = ((h + tile - 1) // tile) * ((w + tile - 1) // tile)
-              n = 0
-              for y in range(0, h, tile):
-                  for x in range(0, w, tile):
-                      y1, x1 = min(h, y + tile), min(w, x + tile)
-                      o = run(np.ascontiguousarray(p[y:y1 + 2 * pad, x:x1 + 2 * pad]))
-                      o = o[pad * SCALE: pad * SCALE + (y1 - y) * SCALE, pad * SCALE: pad * SCALE + (x1 - x) * SCALE]
-                      out[y * SCALE: y1 * SCALE, x * SCALE: x1 * SCALE] = o
-                      n += 1
-                      if n % 20 == 0 or n == total:
-                          print(f"  upscaling {n}/{total} tiles", flush=True)
-              print(f"Upscaled {w}x{h} -> {w * SCALE}x{h * SCALE} in {time.time() - t0:.0f}s", flush=True)
-              return out
-
-          def upscale(img):
-              import torch
-              net = esrgan()
-              def run(tile):
-                  t = torch.from_numpy(tile).permute(2, 0, 1)[None].float() / 255
-                  with torch.no_grad():
-                      return net(t)[0].permute(1, 2, 0).clamp(0, 1).mul(255).round().byte().numpy()
-              return tiled(run, img)
-
           # ---------- inpainting models: each loader returns fill(crop, crop_mask, version) -> filled crop ----------
           FORK_CFG = {}
           _fb = {}
@@ -342,30 +294,27 @@ jobs:
                   return to_image(out[0].permute(1, 2, 0).numpy() * 255, *mask.shape)
               return fill
 
-          def iopaint_module(name):
-              # IOPaint's MAT / ZITS code, imported without the rest of IOPaint (its Stable Diffusion parts need diffusers)
-              if "m" not in _iop:
-                  import types
-                  base = os.path.join(os.environ["IOP_DIR"], "iopaint")
-                  for n, p in (("iopaint", base), ("iopaint.model", os.path.join(base, "model"))):
-                      m = types.ModuleType(n)
-                      m.__path__ = [p]
-                      sys.modules[n] = m
-                  dm = types.ModuleType("diffusers")
-                  dm.__getattr__ = lambda attr: type(attr, (), {})
-                  sys.modules["diffusers"] = dm
-                  _iop["m"] = True
-              import importlib
-              return importlib.import_module("iopaint.model." + name)
+          MODEL_DIR = os.path.expanduser("~/models/iopaint")
+          POWERPAINT = "Sanster/PowerPaint-V1-stable-diffusion-inpainting"
 
-          def load_iopaint(name):
-              mod = iopaint_module(name)
-              from iopaint.schema import InpaintRequest
-              cfg = InpaintRequest()
-              model = (mod.MAT if name == "mat" else mod.ZITS)("cpu")
+          def load_cli(model, kind):
+              # IOPaint's own command line: MAT, ZITS and PowerPaint all run through it
               def fill(img, mask, version):
-                  out = model._pad_forward(np.ascontiguousarray(img), np.ascontiguousarray(mask), cfg)  # BGR
-                  return np.clip(out, 0, 255).astype(np.uint8)[:, :, ::-1]
+                  import json, subprocess, tempfile
+                  d = tempfile.mkdtemp(dir=os.environ["RUNNER_TEMP"])
+                  for sub in ("i", "m"):
+                      os.makedirs(f"{d}/{sub}")
+                  Image.fromarray(img).save(f"{d}/i/c.png")
+                  Image.fromarray(mask).save(f"{d}/m/c.png")
+                  cfg = {"hd_strategy": "Original"}
+                  if kind == "powerpaint":  # object removal: no prompt, a different seed per version
+                      cfg.update(powerpaint_task="object-remove", prompt="", negative_prompt="", sd_seed=41 + version,
+                                 sd_steps=int(os.environ.get("PP_STEPS") or 20), sd_strength=1.0, sd_guidance_scale=7.5)
+                  json.dump(cfg, open(f"{d}/cfg.json", "w"))
+                  subprocess.run(["iopaint", "run", "--model", model, "--device", "cpu", "--image", f"{d}/i",
+                                  "--mask", f"{d}/m", "--output", f"{d}/o", "--config", f"{d}/cfg.json",
+                                  "--model-dir", MODEL_DIR], check=True)
+                  return np.array(Image.open(f"{d}/o/c.png").convert("RGB"))
               return fill
 
           # ---------- cropping, filling, pasting ----------
@@ -399,7 +348,7 @@ jobs:
                   out = cv2.resize(out, (cw, ch), interpolation=cv2.INTER_LINEAR)
               return out, m, (x0, y0, x1, y1)
 
-          NAMES = ["lama_large_512px", "big-lama", "mat", "zits"]
+          NAMES = ["lama_large_512px", "big-lama", "mat", "zits", "powerpaint"]
 
           def model_sizes(name, size):
               # processing size per model: MAT is made for 512 px, ZITS gets slow above about 1000 px
@@ -407,75 +356,48 @@ jobs:
                   return max(256, min(512, size // 3))
               if name == "zits":
                   return min(size, 1024)
+              if name == "powerpaint":  # Stable Diffusion 1.5 based: 512-640 px is the practical range on CPU
+                  return 640 if size >= 1024 else 512
               return size
 
           def save(path, rgb):
               cv2.imwrite(path, cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR), [cv2.IMWRITE_PNG_COMPRESSION, 3])
 
           def main():
-              folder, outdir, choice, mode = sys.argv[1], sys.argv[2], os.environ["MODEL"], os.environ["UPSCALE"]
+              folder, outdir, choice = sys.argv[1], sys.argv[2], os.environ["MODEL"]
               names = NAMES if choice == "all" else [choice]
               models = os.path.expanduser("~/models")
-              os.environ.setdefault("TORCH_HOME", f"{models}/torch")  # MAT / ZITS download here, so it gets cached
               loaders = {
                   "lama_large_512px": load_lama_large,
                   "big-lama": lambda: load_big_lama(f"{models}/big-lama.pt"),
-                  "mat": lambda: load_iopaint("mat"),
-                  "zits": lambda: load_iopaint("zits"),
+                  "mat": lambda: load_cli("mat", "mat"),
+                  "zits": lambda: load_cli("zits", "zits"),
+                  "powerpaint": lambda: load_cli(POWERPAINT, "powerpaint"),
               }
-              n_versions = int(os.environ["VERSIONS"])
-              variants = VARIANTS[:n_versions]
+              ver = int(os.environ["VERSION"])  # this runner makes just this one version
+              variants = [VARIANTS[ver - 1]]
               o_path, m_path = find_pair(folder)
               orig = load_path(o_path)
               mask_o = make_mask(orig, load_path(m_path))
               Image.fromarray(mask_o).save(os.path.join(outdir, "mask_used.png"))
               H, W = mask_o.shape
 
-              # ---- the working image: 0 upscaled (or not) ----
-              S, rx0, ry0 = 1, 0, 0
-              work, mask_w = orig, mask_o
-              if mode == "x4-keep-big":
-                  S = SCALE
-                  work = upscale(orig)
-                  mask_w = (cv2.resize(mask_o, (W * S, H * S), interpolation=cv2.INTER_LINEAR) > 127).astype(np.uint8) * 255
-              elif mode == "x4-shrink-back":
-                  # only the area around the mark needs upscaling: everything else stays the original, pixel for pixel
-                  S = SCALE
-                  ys, xs = np.nonzero(mask_o)
-                  gmax = max(g for _, g in variants)
-                  bx0, bx1, by0, by1 = xs.min(), xs.max() + 1, ys.min(), ys.max() + 1
-                  reach = gmax + max(CTX_UP, (bx1 - bx0) + 2 * gmax, (by1 - by0) + 2 * gmax)
-                  rx0, ry0 = max(0, bx0 - reach), max(0, by0 - reach)
-                  rx1, ry1 = min(W, bx1 + reach), min(H, by1 + reach)
-                  work = upscale(orig[ry0:ry1, rx0:rx1])
-                  print(f"Upscaled only the area around the mark ({rx1 - rx0}x{ry1 - ry0} px)", flush=True)
-              ctx = CTX_UP * S if S > 1 else 256
+              work, mask_w, S, ctx = orig, mask_o, 1, 256
 
               done, failed = 0, []
               for name in names:
                   try:
                       fill = loaders[name]()
-                      for i, (size, grow) in enumerate(variants, 1):
+                      for i, (size, grow) in enumerate(variants, ver):
                           size = model_sizes(name, size)
                           if name == "lama_large_512px":
                               FORK_CFG["size"] = size  # the app's own code does the resizing
                               size = 0
-                          if mode == "x4-shrink-back":
-                              mg = grow_mask(mask_o, grow)[ry0:ry0 + work.shape[0] // S, rx0:rx0 + work.shape[1] // S]
-                              mw = cv2.resize(mg, (work.shape[1], work.shape[0]), interpolation=cv2.INTER_NEAREST)
-                              out, m, (x0, y0, x1, y1) = fill_crop(fill, work, mw, size, i, ctx, S)
-                              small = cv2.resize(out, ((x1 - x0) // S, (y1 - y0) // S), interpolation=cv2.INTER_AREA)
-                              sx0, sy0 = rx0 + x0 // S, ry0 + y0 // S
-                              ms = mg[y0 // S: y1 // S, x0 // S: x1 // S] > 0
-                              result = orig.copy()
-                              region = result[sy0: sy0 + small.shape[0], sx0: sx0 + small.shape[1]]
-                              region[ms] = small[ms]
-                          else:
-                              mw = grow_mask(mask_w, grow * S)
-                              out, m, (x0, y0, x1, y1) = fill_crop(fill, work, mw, size, i, ctx, 1)
-                              result = work.copy()
-                              region = result[y0:y1, x0:x1]
-                              region[m > 0] = out[m > 0]  # everything outside the mask stays untouched
+                          mw = grow_mask(mask_w, grow)
+                          out, m, (x0, y0, x1, y1) = fill_crop(fill, work, mw, size, i, ctx, 1)
+                          result = work.copy()
+                          region = result[y0:y1, x0:x1]
+                          region[m > 0] = out[m > 0]  # everything outside the mask stays untouched
                           save(os.path.join(outdir, f"{name}_v{i}.png"), result)
                           done += 1
                           print(f"{name} version {i} done", flush=True)
@@ -492,10 +414,42 @@ jobs:
           PY
           python "$RUNNER_TEMP/code/inpaint.py" "$RUNNER_TEMP/in" "$RUNNER_TEMP/out"
 
-      - name: Lock output
+      - name: Lock this version
         env:
           ZIP_PASSWORD: ${{ secrets.ZIP_PASSWORD }}
-        run: 7z a -tzip -mem=AES256 -mx=0 -p"$ZIP_PASSWORD" edited.zip "$RUNNER_TEMP"/out/* >/dev/null
+        run: 7z a -tzip -mem=AES256 -mx=0 -p"$ZIP_PASSWORD" part.zip "$RUNNER_TEMP"/out/* >/dev/null
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: part-${{ matrix.v }}
+          path: part.zip
+          retention-days: 1
+          compression-level: 0
+          if-no-files-found: error
+
+  collect:
+    needs: [plan, run]
+    if: ${{ !cancelled() && needs.plan.result == 'success' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: part-*
+          path: parts
+
+      - name: Put everything in one locked zip
+        env:
+          ZIP_PASSWORD: ${{ secrets.ZIP_PASSWORD }}
+        run: |
+          mkdir all
+          n=0
+          for z in parts/*/part.zip; do
+            [ -f "$z" ] || continue
+            7z x -y -p"$ZIP_PASSWORD" -oall "$z" >/dev/null && n=$((n+1))
+          done
+          [ "$n" -gt 0 ] || { echo "No version finished - see the failed runs above"; exit 1; }
+          echo "$n versions collected"
+          7z a -tzip -mem=AES256 -mx=0 -p"$ZIP_PASSWORD" edited.zip ./all/* >/dev/null
 
       - uses: actions/upload-artifact@v4
         with:
