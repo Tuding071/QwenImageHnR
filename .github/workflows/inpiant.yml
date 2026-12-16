@@ -76,7 +76,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/venv
-          key: inpaint-venv-${{ runner.os }}-${{ steps.py.outputs.python-version }}-${{ env.NEED_IOP }}-v1
+          key: inpaint-venv-${{ runner.os }}-${{ steps.py.outputs.python-version }}-${{ env.NEED_IOP }}-v2
 
       - name: Install packages
         if: steps.venv.outputs.cache-hit != 'true'
@@ -84,7 +84,7 @@ jobs:
           python -m venv ~/venv
           . ~/venv/bin/activate
           printf 'numpy<2\nopencv-python==4.10.0.84\nopencv-python-headless==4.10.0.84\n' > "$RUNNER_TEMP/c.txt"
-          pip install -q -c "$RUNNER_TEMP/c.txt" torch --index-url https://download.pytorch.org/whl/cpu
+          pip install -q -c "$RUNNER_TEMP/c.txt" torch torchvision --index-url https://download.pytorch.org/whl/cpu
           pip install -q -c "$RUNNER_TEMP/c.txt" numpy pillow termcolor einops
           if [ "$NEED_IOP" = true ]; then
             pip install -q -c "$RUNNER_TEMP/c.txt" iopaint==1.6.0
@@ -92,6 +92,7 @@ jobs:
           fi
           pip install -q -c "$RUNNER_TEMP/c.txt" --force-reinstall --no-deps opencv-python-headless
           python -c "import cv2, numpy, torch; print(cv2.__version__, numpy.__version__, torch.__version__)"
+          if [ "$NEED_IOP" = true ]; then python -c "import torchvision, diffusers, transformers; from diffusers import ControlNetModel; print(torchvision.__version__, diffusers.__version__, transformers.__version__)"; fi
 
       - name: Use the cached environment
         run: echo "$HOME/venv/bin" >> "$GITHUB_PATH"
