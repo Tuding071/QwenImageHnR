@@ -1,3 +1,4 @@
+
 name: Inpaint
 
 on:
@@ -52,6 +53,7 @@ jobs:
       VERSION: ${{ matrix.v }}
       PP_STEPS: ${{ inputs.powerpaint_steps }}
       NEED_IOP: ${{ contains(fromJSON('["mat","zits","powerpaint","all"]'), inputs.model) }}
+
     steps:
       - uses: actions/checkout@v4
 
@@ -70,7 +72,6 @@ jobs:
         with:
           python-version: '3.11'
 
-      # The whole Python environment is cached, so only the first run installs anything
       - name: Cache Python environment
         id: venv
         uses: actions/cache@v4
@@ -97,6 +98,33 @@ jobs:
       - name: Use the cached environment
         run: echo "$HOME/venv/bin" >> "$GITHUB_PATH"
 
+      # FIX: IOPaint 1.6.0 batch processing omits disable_nsfw
+      - name: Patch IOPaint batch initialization
+        if: env.NEED_IOP == 'true'
+        run: |
+          FILE="$HOME/venv/lib/python3.11/site-packages/iopaint/batch_processing.py"
+
+          python - "$FILE" <<'PY'
+          import sys
+          from pathlib import Path
+
+          p = Path(sys.argv[1])
+          s = p.read_text()
+
+          old = "ModelManager(name=model, device=device)"
+          new = "ModelManager(name=model, device=device, disable_nsfw=True)"
+
+          if new in s:
+              print("Already patched")
+          elif old in s:
+              p.write_text(s.replace(old, new, 1))
+              print("IOPaint batch initialization patched")
+          else:
+              raise SystemExit(
+                  "Could not find expected ModelManager initialization"
+              )
+          PY
+
       - name: Cache models
         uses: actions/cache@v4
         with:
@@ -106,12 +134,18 @@ jobs:
       - name: Get models and code
         run: |
           mkdir -p ~/models/fork ~/models/iopaint "$RUNNER_TEMP/code"
-          get() { [ -f "$2" ] || { curl -fL --retry 5 -o "$2.part" "$1" && mv "$2.part" "$2"; } || echo "::warning::download failed: $1"; }
+
+          get() {
+            [ -f "$2" ] || {
+              curl -fL --retry 5 -o "$2.part" "$1" && mv "$2.part" "$2"
+            } || echo "::warning::download failed: $1"
+          }
+
           if [[ "$MODEL" == big-lama || "$MODEL" == all ]]; then
             get https://huggingface.co/okaris/simple-lama/resolve/main/big-lama.pt ~/models/big-lama.pt
           fi
+
           if [[ "$MODEL" == lama_large_512px || "$MODEL" == all ]]; then
-            # the app's own inpainting code (GPL-3.0), pinned to one commit; its model is fetched on first use
             BV="$RUNNER_TEMP/bv"
             git init -q "$BV" && cd "$BV"
             git remote add origin https://github.com/CoSciBlog/BallonsTranslator-vibe
@@ -120,35 +154,50 @@ jobs:
             ln -s ~/models/fork "$BV/data/models"
             echo "BV_DIR=$BV" >> "$GITHUB_ENV"
           fi
-          # IOPaint downloads its models into the cached folder (skipped when already there)
+
           for m in mat zits powerpaint; do
             [[ "$MODEL" == "$m" || "$MODEL" == all ]] || continue
-            name=$m; [ "$m" = powerpaint ] && name=Sanster/PowerPaint-V1-stable-diffusion-inpainting
+            name=$m
+            [ "$m" = powerpaint ] && name=Sanster/PowerPaint-V1-stable-diffusion-inpainting
             iopaint download --model "$name" --model-dir ~/models/iopaint || echo "::warning::download failed: $name"
           done
 
       - name: Inpaint
         run: |
           mkdir "$RUNNER_TEMP/out"
+
           cat > "$RUNNER_TEMP/code/inpaint.py" <<'PY'
           import glob, os, sys
           import cv2
           import numpy as np
           from PIL import Image, ImageOps
 
-          # (processing size, mask grow in px) - version 1 is the default
-          _first = [(1536, 4), (1536, 12), (1536, 20), (1024, 4), (1024, 12),
-                    (768, 4), (1536, 0), (768, 12), (512, 8), (2048, 4)]
-          _rest = [(s, g) for s in (1536, 1024, 768, 2048, 512, 1280, 896, 640, 1792, 384)
-                   for g in (4, 12, 20, 0, 8, 2, 6, 10, 16, 24) if (s, g) not in _first]
+          _first = [
+              (1536, 4), (1536, 12), (1536, 20), (1024, 4), (1024, 12),
+              (768, 4), (1536, 0), (768, 12), (512, 8), (2048, 4)
+          ]
+
+          _rest = [
+              (s, g)
+              for s in (1536, 1024, 768, 2048, 512, 1280, 896, 640, 1792, 384)
+              for g in (4, 12, 20, 0, 8, 2, 6, 10, 16, 24)
+              if (s, g) not in _first
+          ]
+
           VARIANTS = (_first + _rest)[:100]
 
           IMG_EXT = (".png", ".jpg", ".jpeg", ".webp", ".bmp")
-          # marker colors GreyMark can paint with
-          APP_COLORS = [(255, 0, 0), (0, 224, 0), (0, 128, 255), (255, 255, 0), (255, 0, 255), (255, 255, 255), (0, 0, 0)]
+
+          APP_COLORS = [
+              (255, 0, 0), (0, 224, 0), (0, 128, 255),
+              (255, 255, 0), (255, 0, 255), (255, 255, 255),
+              (0, 0, 0)
+          ]
 
           def load_path(p):
-              return np.array(ImageOps.exif_transpose(Image.open(p)).convert("RGB"))
+              return np.array(
+                  ImageOps.exif_transpose(Image.open(p)).convert("RGB")
+              )
 
           def find_pair(folder):
               stems = {}
@@ -156,269 +205,506 @@ jobs:
                   s, e = os.path.splitext(os.path.basename(p))
                   if e.lower() in IMG_EXT:
                       stems[s] = p
-              for s, p in stems.items():  # GreyMark names: photo + photo_mark
+
+              for s, p in stems.items():
                   if s.endswith("_mark") and s[:-5] in stems:
                       return stems[s[:-5]], p
+
               if "0" in stems and "1" in stems:
                   return stems["0"], stems["1"]
-              sys.exit("The zip needs two images: 0 and 1 (or photo and photo_mark from GreyMark)")
+
+              sys.exit(
+                  "The zip needs two images: 0 and 1 "
+                  "(or photo and photo_mark from GreyMark)"
+              )
 
           def make_mask(orig, marked):
               h, w = orig.shape[:2]
               mh, mw = marked.shape[:2]
+
               if abs(mw / mh - w / h) > 0.02:
-                  sys.exit("The two images have different shapes (was the marked one cropped or screenshotted?)")
+                  sys.exit(
+                      "The two images have different shapes "
+                      "(was the marked one cropped or screenshotted?)"
+                  )
+
               if (mh, mw) != (h, w):
-                  marked = cv2.resize(marked, (w, h), interpolation=cv2.INTER_AREA)
-              diff = np.abs(orig.astype(np.int16) - marked.astype(np.int16)).max(axis=2)
-              seed = cv2.morphologyEx((diff > 24).astype(np.uint8), cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
+                  marked = cv2.resize(
+                      marked, (w, h), interpolation=cv2.INTER_AREA
+                  )
+
+              diff = np.abs(
+                  orig.astype(np.int16) - marked.astype(np.int16)
+              ).max(axis=2)
+
+              seed = cv2.morphologyEx(
+                  (diff > 24).astype(np.uint8),
+                  cv2.MORPH_OPEN,
+                  np.ones((3, 3), np.uint8)
+              )
+
               ys, xs = np.nonzero(seed)
+
               if len(xs) == 0:
                   sys.exit("No scribble found in the marked image")
-              x0, x1 = max(0, xs.min() - 16), min(w, xs.max() + 17)
-              y0, y1 = max(0, ys.min() - 16), min(h, ys.max() + 17)
+
+              x0 = max(0, xs.min() - 16)
+              x1 = min(w, xs.max() + 17)
+              y0 = max(0, ys.min() - 16)
+              y1 = min(h, ys.max() + 17)
+
               o = orig[y0:y1, x0:x1].astype(np.float32)
               b = marked[y0:y1, x0:x1].astype(np.float32)
               seed = seed[y0:y1, x0:x1] > 0
-              # A marked pixel is  o + alpha * (color - o).  Find the marker color that explains the
-              # changes best, then solve alpha for every pixel.
+
               best = None
+
               for c in APP_COLORS:
                   d = np.array(c, np.float32) - o
                   den = (d * d).sum(axis=2)
-                  alpha = np.where(den > 300, ((b - o) * d).sum(axis=2) / np.maximum(den, 1), 0).clip(0, 1)
-                  resid = ((b - o - alpha[..., None] * d) ** 2).sum(axis=2)
+
+                  alpha = np.where(
+                      den > 300,
+                      ((b - o) * d).sum(axis=2) / np.maximum(den, 1),
+                      0
+                  ).clip(0, 1)
+
+                  resid = (
+                      (b - o - alpha[..., None] * d) ** 2
+                  ).sum(axis=2)
+
                   score = float(resid[seed].mean())
+
                   if best is None or score < best[0]:
                       best = (score, c, alpha)
+
               _, color, alpha = best
-              strength = float(np.percentile(alpha[seed], 90))  # the stroke's real opacity
-              # keep only pixels at least half as marked as the solid stroke: soft edges and JPEG fringes drop out
-              sub = ((alpha >= max(0.5 * strength, 0.12)) & (diff[y0:y1, x0:x1] > 12)).astype(np.uint8) * 255
-              sub = cv2.morphologyEx(sub, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
-              sub = cv2.morphologyEx(sub, cv2.MORPH_CLOSE, np.ones((5, 5), np.uint8))
-              n, lab, st, _ = cv2.connectedComponentsWithStats(sub, connectivity=8)
+
+              strength = float(np.percentile(alpha[seed], 90))
+
+              sub = (
+                  (alpha >= max(0.5 * strength, 0.12))
+                  & (diff[y0:y1, x0:x1] > 12)
+              ).astype(np.uint8) * 255
+
+              sub = cv2.morphologyEx(
+                  sub, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8)
+              )
+
+              sub = cv2.morphologyEx(
+                  sub, cv2.MORPH_CLOSE, np.ones((5, 5), np.uint8)
+              )
+
+              n, lab, st, _ = cv2.connectedComponentsWithStats(
+                  sub, connectivity=8
+              )
+
               for i in range(1, n):
                   if st[i, cv2.CC_STAT_AREA] < 30:
                       sub[lab == i] = 0
+
               m = np.zeros((h, w), np.uint8)
               m[y0:y1, x0:x1] = sub
+
               share = (m > 0).mean()
+
               if share == 0:
                   sys.exit("No scribble found in the marked image")
+
               if share > 0.6:
-                  sys.exit("Over 60% looks scribbled - are the two images the same photo?")
-              print(f"Marker color {color}, opacity about {strength:.0%}, mask covers {share:.1%} of the image")
+                  sys.exit(
+                      "Over 60% looks scribbled - "
+                      "are the two images the same photo?"
+                  )
+
+              print(
+                  f"Marker color {color}, opacity about {strength:.0%}, "
+                  f"mask covers {share:.1%} of the image"
+              )
+
               return m
 
           def pad_square(a, minimum=64):
               h, w = a.shape[:2]
-              side = max(minimum, (max(h, w) + 63) // 64 * 64)
-              return cv2.copyMakeBorder(a, 0, side - h, 0, side - w, cv2.BORDER_REFLECT)
+              side = max(
+                  minimum,
+                  (max(h, w) + 63) // 64 * 64
+              )
+              return cv2.copyMakeBorder(
+                  a, 0, side - h, 0, side - w, cv2.BORDER_REFLECT
+              )
 
           def tensors(img, mask, minimum=64):
               import torch
-              ti = torch.from_numpy(pad_square(img, minimum).copy()).permute(2, 0, 1)[None].float()
-              tm = (torch.from_numpy(pad_square(mask, minimum).copy())[None, None].float() / 255 >= 0.5).float()
+
+              ti = torch.from_numpy(
+                  pad_square(img, minimum).copy()
+              ).permute(2, 0, 1)[None].float()
+
+              tm = (
+                  torch.from_numpy(
+                      pad_square(mask, minimum).copy()
+                  )[None, None].float() / 255 >= 0.5
+              ).float()
+
               return ti, tm
 
           def to_image(t, h, w):
               return t.round().clip(0, 255).astype(np.uint8)[:h, :w]
 
-          # ---------- inpainting models: each loader returns fill(crop, crop_mask, version) -> filled crop ----------
           FORK_CFG = {}
           _fb = {}
           _iop = {}
 
           def fork_module():
-              # BallonsTranslator-vibe's own inpainters, without its GUI/OCR/translator parts
               if "fb" not in _fb:
                   import types
+
                   repo = os.environ["BV_DIR"]
                   sys.path.insert(0, repo)
-                  os.chdir(repo)  # the app uses paths like data/models/... relative to its folder
+                  os.chdir(repo)
+
                   pkg = types.ModuleType("modules")
                   pkg.__path__ = [os.path.join(repo, "modules")]
                   sys.modules["modules"] = pkg
+
                   td = types.ModuleType("modules.textdetector")
                   td.TextBlock = type("TextBlock", (), {})
                   sys.modules["modules.textdetector"] = td
+
                   import modules.inpaint.base as fb
                   _fb["fb"] = fb
+
               return _fb["fb"]
 
           def fetch_files(cls):
-              import hashlib, subprocess
+              import hashlib
+              import subprocess
+
               for e in cls.download_file_list or []:
                   dest = e["files"]
+
                   if not isinstance(dest, str) or "save_dir" in e:
-                      raise RuntimeError("unsupported download entry: " + repr(e)[:120])
+                      raise RuntimeError(
+                          "unsupported download entry: " + repr(e)[:120]
+                      )
+
                   want = e.get("sha256_pre_calculated")
+
                   def ok():
                       if not os.path.exists(dest):
                           return False
+
                       if not want:
                           return True
+
                       h = hashlib.sha256()
+
                       with open(dest, "rb") as f:
                           for chunk in iter(lambda: f.read(1 << 20), b""):
                               h.update(chunk)
+
                       return h.hexdigest() == want
+
                   if ok():
                       continue
+
                   os.makedirs(os.path.dirname(dest), exist_ok=True)
+
                   print("Downloading", dest, flush=True)
-                  subprocess.run(["curl", "-fL", "--retry", "5", "-o", dest + ".part", e["url"]], check=True)
+
+                  subprocess.run(
+                      [
+                          "curl", "-fL", "--retry", "5",
+                          "-o", dest + ".part", e["url"]
+                      ],
+                      check=True
+                  )
+
                   os.replace(dest + ".part", dest)
+
                   if not ok():
                       raise RuntimeError("checksum mismatch for " + dest)
 
           def load_lama_large():
               fb = fork_module()
               cls = fb.INPAINTERS.module_dict["lama_large_512px"]
+
               fetch_files(cls)
+
               inp = cls()
               inp._load_model()
+
               def fill(img, mask, version):
                   inp.inpaint_size = int(FORK_CFG["size"])
-                  out = inp._inpaint(np.ascontiguousarray(img), np.ascontiguousarray(mask))
+
+                  out = inp._inpaint(
+                      np.ascontiguousarray(img),
+                      np.ascontiguousarray(mask)
+                  )
+
                   return np.asarray(out).clip(0, 255).astype(np.uint8)
+
               return fill
 
           def load_big_lama(path):
               import torch
+
               model = torch.jit.load(path, map_location="cpu").eval()
+
               def fill(img, mask, version):
                   ti, tm = tensors(img, mask)
+
                   with torch.no_grad():
                       out = model(ti / 255 * (1 - tm), tm)
-                  return to_image(out[0].permute(1, 2, 0).numpy() * 255, *mask.shape)
+
+                  return to_image(
+                      out[0].permute(1, 2, 0).numpy() * 255,
+                      *mask.shape
+                  )
+
               return fill
 
           MODEL_DIR = os.path.expanduser("~/models/iopaint")
-          POWERPAINT = "Sanster/PowerPaint-V1-stable-diffusion-inpainting"
+
+          POWERPAINT = (
+              "Sanster/PowerPaint-V1-stable-diffusion-inpainting"
+          )
 
           def load_cli(model, kind):
-              # IOPaint's own command line: MAT, ZITS and PowerPaint all run through it
               def fill(img, mask, version):
-                  import json, subprocess, tempfile
-                  d = tempfile.mkdtemp(dir=os.environ["RUNNER_TEMP"])
+                  import json
+                  import subprocess
+                  import tempfile
+
+                  d = tempfile.mkdtemp(
+                      dir=os.environ["RUNNER_TEMP"]
+                  )
+
                   for sub in ("i", "m"):
                       os.makedirs(f"{d}/{sub}")
+
                   Image.fromarray(img).save(f"{d}/i/c.png")
                   Image.fromarray(mask).save(f"{d}/m/c.png")
+
                   cfg = {"hd_strategy": "Original"}
-                  if kind == "powerpaint":  # object removal: no prompt, a different seed per version
-                      cfg.update(powerpaint_task="object-remove", prompt="", negative_prompt="", sd_seed=41 + version,
-                                 sd_steps=int(os.environ.get("PP_STEPS") or 20), sd_strength=1.0, sd_guidance_scale=7.5)
+
+                  if kind == "powerpaint":
+                      cfg.update(
+                          powerpaint_task="object-remove",
+                          prompt="",
+                          negative_prompt="",
+                          sd_seed=41 + version,
+                          sd_steps=int(
+                              os.environ.get("PP_STEPS") or 20
+                          ),
+                          sd_strength=1.0,
+                          sd_guidance_scale=7.5
+                      )
+
                   json.dump(cfg, open(f"{d}/cfg.json", "w"))
-                  subprocess.run(["iopaint", "run", "--model", model, "--device", "cpu", "--image", f"{d}/i",
-                                  "--mask", f"{d}/m", "--output", f"{d}/o", "--config", f"{d}/cfg.json",
-                                  "--model-dir", MODEL_DIR], check=True)
-                  return np.array(Image.open(f"{d}/o/c.png").convert("RGB"))
+
+                  subprocess.run(
+                      [
+                          "iopaint", "run",
+                          "--model", model,
+                          "--device", "cpu",
+                          "--image", f"{d}/i",
+                          "--mask", f"{d}/m",
+                          "--output", f"{d}/o",
+                          "--config", f"{d}/cfg.json",
+                          "--model-dir", MODEL_DIR
+                      ],
+                      check=True
+                  )
+
+                  return np.array(
+                      Image.open(f"{d}/o/c.png").convert("RGB")
+                  )
+
               return fill
 
-          # ---------- cropping, filling, pasting ----------
           def grow_mask(mask, grow):
               if not grow:
                   return mask
-              k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * grow + 1, 2 * grow + 1))
+
+              k = cv2.getStructuringElement(
+                  cv2.MORPH_ELLIPSE,
+                  (2 * grow + 1, 2 * grow + 1)
+              )
+
               return cv2.dilate(mask, k)
 
           def fill_crop(fill, img, mask, size, version, ctx, align):
-              """Crop around the mask (with surrounding context), fill it, return (filled crop, crop mask, box).
-              The box is aligned to multiples of `align` so it can be shrunk back exactly."""
               H, W = mask.shape
+
               ys, xs = np.nonzero(mask)
-              x0, x1, y0, y1 = xs.min(), xs.max() + 1, ys.min(), ys.max() + 1
+
+              x0, x1 = xs.min(), xs.max() + 1
+              y0, y1 = ys.min(), ys.max() + 1
+
               pad = max(ctx, x1 - x0, y1 - y0)
+
               x0, y0 = max(0, x0 - pad), max(0, y0 - pad)
               x1, y1 = min(W, x1 + pad), min(H, y1 + pad)
+
               x0, y0 = x0 // align * align, y0 // align * align
               x1, y1 = min(W, -(-x1 // align) * align), min(H, -(-y1 // align) * align)
+
               c, m = img[y0:y1, x0:x1], mask[y0:y1, x0:x1]
+
               ch, cw = m.shape
               small, sm = c, m
+
               if size and max(ch, cw) > size:
                   s = size / max(ch, cw)
-                  dim = (max(1, round(cw * s)), max(1, round(ch * s)))
-                  small = cv2.resize(c, dim, interpolation=cv2.INTER_AREA)
-                  sm = (cv2.resize(m, dim, interpolation=cv2.INTER_LINEAR) > 0).astype(np.uint8) * 255
+
+                  dim = (
+                      max(1, round(cw * s)),
+                      max(1, round(ch * s))
+                  )
+
+                  small = cv2.resize(
+                      c, dim, interpolation=cv2.INTER_AREA
+                  )
+
+                  sm = (
+                      cv2.resize(
+                          m, dim, interpolation=cv2.INTER_LINEAR
+                      ) > 0
+                  ).astype(np.uint8) * 255
+
               out = fill(small, sm, version)
+
               if out.shape[:2] != (ch, cw):
-                  out = cv2.resize(out, (cw, ch), interpolation=cv2.INTER_LINEAR)
+                  out = cv2.resize(
+                      out, (cw, ch), interpolation=cv2.INTER_LINEAR
+                  )
+
               return out, m, (x0, y0, x1, y1)
 
-          NAMES = ["lama_large_512px", "big-lama", "mat", "zits", "powerpaint"]
+          NAMES = [
+              "lama_large_512px", "big-lama", "mat",
+              "zits", "powerpaint"
+          ]
 
           def model_sizes(name, size):
-              # processing size per model: MAT is made for 512 px, ZITS gets slow above about 1000 px
               if name == "mat":
                   return max(256, min(512, size // 3))
+
               if name == "zits":
                   return min(size, 1024)
-              if name == "powerpaint":  # Stable Diffusion 1.5 based: 512-640 px is the practical range on CPU
+
+              if name == "powerpaint":
                   return 640 if size >= 1024 else 512
+
               return size
 
           def save(path, rgb):
-              cv2.imwrite(path, cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR), [cv2.IMWRITE_PNG_COMPRESSION, 3])
+              cv2.imwrite(
+                  path,
+                  cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR),
+                  [cv2.IMWRITE_PNG_COMPRESSION, 3]
+              )
 
           def main():
-              folder, outdir, choice = sys.argv[1], sys.argv[2], os.environ["MODEL"]
+              folder, outdir, choice = (
+                  sys.argv[1], sys.argv[2], os.environ["MODEL"]
+              )
+
               names = NAMES if choice == "all" else [choice]
+
               models = os.path.expanduser("~/models")
+
               loaders = {
                   "lama_large_512px": load_lama_large,
-                  "big-lama": lambda: load_big_lama(f"{models}/big-lama.pt"),
+                  "big-lama": lambda: load_big_lama(
+                      f"{models}/big-lama.pt"
+                  ),
                   "mat": lambda: load_cli("mat", "mat"),
                   "zits": lambda: load_cli("zits", "zits"),
-                  "powerpaint": lambda: load_cli(POWERPAINT, "powerpaint"),
+                  "powerpaint": lambda: load_cli(
+                      POWERPAINT, "powerpaint"
+                  )
               }
-              ver = int(os.environ["VERSION"])  # this runner makes just this one version
+
+              ver = int(os.environ["VERSION"])
               variants = [VARIANTS[ver - 1]]
+
               o_path, m_path = find_pair(folder)
+
               orig = load_path(o_path)
               mask_o = make_mask(orig, load_path(m_path))
-              Image.fromarray(mask_o).save(os.path.join(outdir, "mask_used.png"))
+
+              Image.fromarray(mask_o).save(
+                  os.path.join(outdir, "mask_used.png")
+              )
+
               H, W = mask_o.shape
 
               work, mask_w, S, ctx = orig, mask_o, 1, 256
 
               done, failed = 0, []
+
               for name in names:
                   try:
                       fill = loaders[name]()
+
                       for i, (size, grow) in enumerate(variants, ver):
                           size = model_sizes(name, size)
+
                           if name == "lama_large_512px":
-                              FORK_CFG["size"] = size  # the app's own code does the resizing
+                              FORK_CFG["size"] = size
                               size = 0
+
                           mw = grow_mask(mask_w, grow)
-                          out, m, (x0, y0, x1, y1) = fill_crop(fill, work, mw, size, i, ctx, 1)
+
+                          out, m, (x0, y0, x1, y1) = fill_crop(
+                              fill, work, mw, size, i, ctx, 1
+                          )
+
                           result = work.copy()
                           region = result[y0:y1, x0:x1]
-                          region[m > 0] = out[m > 0]  # everything outside the mask stays untouched
-                          save(os.path.join(outdir, f"{name}_v{i}.png"), result)
+
+                          region[m > 0] = out[m > 0]
+
+                          save(
+                              os.path.join(
+                                  outdir, f"{name}_v{i}.png"
+                              ),
+                              result
+                          )
+
                           done += 1
-                          print(f"{name} version {i} done", flush=True)
+                          print(
+                              f"{name} version {i} done",
+                              flush=True
+                          )
+
                   except Exception as e:
                       failed.append(name)
-                      print(f"::warning::{name} failed: {e!r}", flush=True)
+                      print(
+                          f"::warning::{name} failed: {e!r}",
+                          flush=True
+                      )
+
               if not done:
                   sys.exit("No model produced a result")
+
               if failed:
                   print("Failed: " + ", ".join(failed))
 
           if __name__ == "__main__":
               main()
           PY
+
           python "$RUNNER_TEMP/code/inpaint.py" "$RUNNER_TEMP/in" "$RUNNER_TEMP/out"
 
       - name: Lock this version
         env:
           ZIP_PASSWORD: ${{ secrets.ZIP_PASSWORD }}
-        run: 7z a -tzip -mem=AES256 -mx=0 -p"$ZIP_PASSWORD" part.zip "$RUNNER_TEMP"/out/* >/dev/null
+        run: |
+          7z a -tzip -mem=AES256 -mx=0 -p"$ZIP_PASSWORD" part.zip "$RUNNER_TEMP"/out/* >/dev/null
 
       - uses: actions/upload-artifact@v4
         with:
@@ -432,6 +718,7 @@ jobs:
     needs: [plan, run]
     if: ${{ !cancelled() && needs.plan.result == 'success' }}
     runs-on: ubuntu-latest
+
     steps:
       - uses: actions/download-artifact@v4
         with:
@@ -444,12 +731,19 @@ jobs:
         run: |
           mkdir all
           n=0
+
           for z in parts/*/part.zip; do
             [ -f "$z" ] || continue
             7z x -y -p"$ZIP_PASSWORD" -oall "$z" >/dev/null && n=$((n+1))
           done
-          [ "$n" -gt 0 ] || { echo "No version finished - see the failed runs above"; exit 1; }
+
+          [ "$n" -gt 0 ] || {
+            echo "No version finished - see the failed runs above"
+            exit 1
+          }
+
           echo "$n versions collected"
+
           7z a -tzip -mem=AES256 -mx=0 -p"$ZIP_PASSWORD" edited.zip ./all/* >/dev/null
 
       - uses: actions/upload-artifact@v4
