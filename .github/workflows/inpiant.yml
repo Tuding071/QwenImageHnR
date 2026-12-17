@@ -408,8 +408,27 @@ jobs:
                   inp.prompt_embeds = emb.to(device=old.device, dtype=old.dtype)
                   del enc, tok
                   gc.collect()
+                  print("FLUX uses the CUSTOM prompt", flush=True)
+              else:
+                  print("FLUX uses the BUILT-IN prompt", flush=True)
+              # FLUX sees the photo as a reference. If the thing to remove is still in it, FLUX copies it
+              # (blurred). So FLUX gets a photo where the marked area is already filled by LaMa, and adds detail.
+              try:
+                  base_fill = load_lama_large()
+              except Exception as e:
+                  base_fill = None
+                  print(f"::warning::no LaMa base for FLUX ({e!r}), using a plain fill", flush=True)
               def fill(img, mask, version):
                   import torch
+                  if base_fill:
+                      keep = FORK_CFG["size"]
+                      FORK_CFG["size"] = min(1536, max(img.shape[:2]))
+                      try:
+                          img = np.asarray(base_fill(img, mask, version)).clip(0, 255).astype(np.uint8)
+                      finally:
+                          FORK_CFG["size"] = keep
+                  else:
+                      img = cv2.inpaint(np.ascontiguousarray(img), (mask > 127).astype(np.uint8) * 255, 5, cv2.INPAINT_TELEA)
                   inp.params["max_resolution"]["value"] = int(FORK_CFG["size"])
                   inp.params["step"]["value"] = int(os.environ.get("FLUX_STEPS") or 8)
                   torch.manual_seed(41 + version)  # versions differ by seed
