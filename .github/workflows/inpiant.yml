@@ -60,6 +60,7 @@ jobs:
           ZIP_PASSWORD: ${{ secrets.ZIP_PASSWORD }}
         run: |
           [ -n "$ZIP_PASSWORD" ] || { echo "Add the ZIP_PASSWORD secret"; exit 1; }
+          echo "TAG=v$(printf %03d "$VERSION")" >> "$GITHUB_ENV"
           shopt -s nullglob nocaseglob
           IMGZ=(*.zip)
           [ ${#IMGZ[@]} -eq 1 ] || { echo "Put exactly one image zip in the repo root"; exit 1; }
@@ -379,8 +380,40 @@ jobs:
                   return 640 if size >= 1024 else 512
               return size
 
-          def save(path, rgb):
-              cv2.imwrite(path, cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR), [cv2.IMWRITE_PNG_COMPRESSION, 3])
+          def encode(rgb, ext, quality=None):
+              import io
+              buf = io.BytesIO()
+              im = Image.fromarray(rgb)
+              if ext in (".jpg", ".jpeg"):
+                  im.save(buf, "JPEG", quality=quality or 95, optimize=True)
+              elif ext == ".webp":
+                  im.save(buf, "WEBP", quality=quality or 95)
+              else:
+                  im.save(buf, "PNG" if ext != ".bmp" else "BMP", optimize=ext != ".bmp")
+              return buf.getvalue()
+
+          def save_like_original(path, rgb, ext, target_bytes):
+              """Same format as the original photo, and about the same file size."""
+              data = encode(rgb, ext)
+              if ext in (".jpg", ".jpeg", ".webp"):
+                  for q in (95, 92, 90, 87, 85, 82, 80, 75, 70, 65, 60):
+                      data = encode(rgb, ext, q)
+                      if len(data) <= target_bytes * 1.05:
+                          break
+              with open(path, "wb") as f:
+                  f.write(data)
+
+          def save_preview(path, rgb, mask):
+              """Small JPEG of the edited area at full detail (plus some surroundings)."""
+              H, W = mask.shape
+              ys, xs = np.nonzero(mask)
+              x0, x1, y0, y1 = xs.min(), xs.max() + 1, ys.min(), ys.max() + 1
+              pad = max(128, (x1 - x0) // 2, (y1 - y0) // 2)
+              c = rgb[max(0, y0 - pad): min(H, y1 + pad), max(0, x0 - pad): min(W, x1 + pad)]
+              if max(c.shape[:2]) > 1600:
+                  s = 1600 / max(c.shape[:2])
+                  c = cv2.resize(c, (round(c.shape[1] * s), round(c.shape[0] * s)), interpolation=cv2.INTER_AREA)
+              Image.fromarray(c).save(path, "JPEG", quality=82, optimize=True)
 
           def main():
               folder, outdir, choice = sys.argv[1], sys.argv[2], os.environ["MODEL"]
@@ -398,7 +431,11 @@ jobs:
               o_path, m_path = find_pair(folder)
               orig = load_path(o_path)
               mask_o = make_mask(orig, load_path(m_path))
-              Image.fromarray(mask_o).save(os.path.join(outdir, "mask_used.png"))
+              ext = os.path.splitext(o_path)[1].lower()
+              o_bytes = os.path.getsize(o_path)
+              os.makedirs(os.path.join(outdir, "full"), exist_ok=True)
+              os.makedirs(os.path.join(outdir, "preview"), exist_ok=True)
+              Image.fromarray(mask_o).save(os.path.join(outdir, "preview", "mask_used.png"))
               H, W = mask_o.shape
 
               work, mask_w, S, ctx = orig, mask_o, 1, 256
@@ -417,7 +454,9 @@ jobs:
                           result = work.copy()
                           region = result[y0:y1, x0:x1]
                           region[m > 0] = out[m > 0]  # everything outside the mask stays untouched
-                          save(os.path.join(outdir, f"{name}_v{i}.png"), result)
+                          base = f"{name}_v{i:03d}"
+                          save_like_original(os.path.join(outdir, "full", base + ext), result, ext, o_bytes)
+                          save_preview(os.path.join(outdir, "preview", base + ".jpg"), result, mask_o)
                           done += 1
                           print(f"{name} version {i} done", flush=True)
                   except Exception as e:
@@ -436,12 +475,25 @@ jobs:
       - name: Lock this version
         env:
           ZIP_PASSWORD: ${{ secrets.ZIP_PASSWORD }}
-        run: 7z a -tzip -mem=AES256 -mx=0 -p"$ZIP_PASSWORD" part.zip "$RUNNER_TEMP"/out/* >/dev/null
+        run: |
+          cd "$RUNNER_TEMP/out"
+          7z a -tzip -mem=AES256 -mx=0 -p"$ZIP_PASSWORD" "$GITHUB_WORKSPACE/full-$TAG.zip" ./full/* >/dev/null
+          7z a -tzip -mem=AES256 -mx=0 -p"$ZIP_PASSWORD" "$GITHUB_WORKSPACE/preview-$TAG.zip" ./preview/* >/dev/null
 
+      # the full-size result of this version only: download this one once you picked a favourite
       - uses: actions/upload-artifact@v4
         with:
-          name: part-${{ matrix.v }}
-          path: part.zip
+          name: full-${{ env.TAG }}
+          path: full-${{ env.TAG }}.zip
+          retention-days: 1
+          compression-level: 0
+          if-no-files-found: error
+
+      # small copy, collected into one artifact by the last job
+      - uses: actions/upload-artifact@v4
+        with:
+          name: preview-${{ env.TAG }}
+          path: preview-${{ env.TAG }}.zip
           retention-days: 1
           compression-level: 0
           if-no-files-found: error
@@ -450,30 +502,41 @@ jobs:
     needs: [plan, run]
     if: ${{ !cancelled() && needs.plan.result == 'success' }}
     runs-on: ubuntu-latest
+    permissions:
+      actions: write
     steps:
       - uses: actions/download-artifact@v4
         with:
-          pattern: part-*
+          pattern: preview-v*
           path: parts
 
-      - name: Put everything in one locked zip
+      - name: Put all previews in one locked zip
         env:
           ZIP_PASSWORD: ${{ secrets.ZIP_PASSWORD }}
         run: |
           mkdir all
           n=0
-          for z in parts/*/part.zip; do
+          for z in parts/*/preview-v*.zip; do
             [ -f "$z" ] || continue
             7z x -y -p"$ZIP_PASSWORD" -oall "$z" >/dev/null && n=$((n+1))
           done
           [ "$n" -gt 0 ] || { echo "No version finished - see the failed runs above"; exit 1; }
           echo "$n versions collected"
-          7z a -tzip -mem=AES256 -mx=0 -p"$ZIP_PASSWORD" edited.zip ./all/* >/dev/null
+          7z a -tzip -mem=AES256 -mx=0 -p"$ZIP_PASSWORD" previews-all.zip ./all/* >/dev/null
 
       - uses: actions/upload-artifact@v4
         with:
-          name: inpainted-images
-          path: edited.zip
+          name: previews-all
+          path: previews-all.zip
           retention-days: 1
           compression-level: 0
           if-no-files-found: error
+
+      - name: Remove the per-version preview artifacts (they are inside previews-all now)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        continue-on-error: true
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts" --paginate \
+            -q '.artifacts[] | select(.name | startswith("preview-v")) | .id' |
+          while read -r id; do gh api -X DELETE "repos/$GITHUB_REPOSITORY/actions/artifacts/$id" >/dev/null; done
