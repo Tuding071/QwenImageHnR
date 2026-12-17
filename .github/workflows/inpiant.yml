@@ -24,7 +24,7 @@ on:
         default: 1
 
       powerpaint_steps:
-        description: PowerPaint steps
+        description: PowerPaint inference steps
         type: choice
         required: true
         default: "20"
@@ -40,9 +40,7 @@ jobs:
 
     env:
       PYTHON_VERSION: "3.11"
-      INPUT_ZIP: input.zip
       OUTPUT_DIR: output
-      NEED_IOP: "false"
 
     steps:
       - name: Checkout repository
@@ -54,36 +52,52 @@ jobs:
           python-version: "3.11"
 
       - name: Validate inputs
+        env:
+          VERSIONS: ${{ inputs.versions }}
         run: |
           python - <<'PY'
           import os
-          versions = int("${{ inputs.versions }}")
+
+          versions = int(os.environ["VERSIONS"])
+
           if not 1 <= versions <= 100:
               raise SystemExit("versions must be between 1 and 100")
+
+          print("Version count:", versions)
           PY
 
-      - name: Download encrypted input
-        env:
-          INPUT_ZIP_URL: ${{ secrets.INPUT_ZIP_URL }}
+      - name: Find ZIP in repository root
         run: |
-          if [ -z "$INPUT_ZIP_URL" ]; then
-            echo "Missing INPUT_ZIP_URL secret"
+          mapfile -t ZIP_FILES < <(find . -maxdepth 1 -type f -iname "*.zip")
+
+          if [ "${#ZIP_FILES[@]}" -ne 1 ]; then
+            echo "Expected exactly one ZIP file in repository root."
+            echo "Found: ${#ZIP_FILES[@]}"
+            printf '%s\n' "${ZIP_FILES[@]}"
             exit 1
           fi
-          curl -L --fail --retry 3 "$INPUT_ZIP_URL" -o "$INPUT_ZIP"
 
-      - name: Extract input ZIP
+          echo "INPUT_ZIP=${ZIP_FILES[0]}" >> "$GITHUB_ENV"
+          echo "Found input ZIP: ${ZIP_FILES[0]}"
+
+      - name: Extract encrypted input ZIP
         env:
           ZIP_PASSWORD: ${{ secrets.ZIP_PASSWORD }}
         run: |
           if [ -z "$ZIP_PASSWORD" ]; then
-            echo "Missing ZIP_PASSWORD secret"
+            echo "Missing ZIP_PASSWORD GitHub Secret"
             exit 1
           fi
+
           sudo apt-get update
           sudo apt-get install -y p7zip-full
+
           mkdir -p input
-          7z x "$INPUT_ZIP" "-p$ZIP_PASSWORD" -oinput -y
+
+          7z x "$INPUT_ZIP" \
+            "-p$ZIP_PASSWORD" \
+            -oinput \
+            -y
 
       - name: Identify original and marked images
         run: |
@@ -92,9 +106,12 @@ jobs:
           from PIL import Image
 
           root = Path("input")
+
           files = [
               p for p in root.rglob("*")
-              if p.suffix.lower() in {".png", ".jpg", ".jpeg", ".webp"}
+              if p.suffix.lower() in {
+                  ".png", ".jpg", ".jpeg", ".webp"
+              }
           ]
 
           original = None
@@ -102,15 +119,19 @@ jobs:
 
           for p in files:
               name = p.stem.lower()
+
               if name in {"photo", "original", "0"}:
                   original = p
-              elif name in {"photo_mark", "marked", "mask", "1"}:
+
+              elif name in {
+                  "photo_mark", "marked", "mask", "1"
+              }:
                   marked = p
 
-          if not original or not marked:
+          if original is None or marked is None:
               raise SystemExit(
-                  "ZIP must contain two images named photo and photo_mark "
-                  "(or original/marked, or 0/1)."
+                  "ZIP must contain two images named photo and "
+                  "photo_mark (or original/marked, or 0/1)."
               )
 
           a = Image.open(original).convert("RGB")
@@ -121,8 +142,13 @@ jobs:
                   f"Image dimensions do not match: {a.size} vs {b.size}"
               )
 
-          Path("original_path.txt").write_text(str(original))
-          Path("marked_path.txt").write_text(str(marked))
+          Path("original_path.txt").write_text(
+              str(original.resolve())
+          )
+
+          Path("marked_path.txt").write_text(
+              str(marked.resolve())
+          )
 
           print("Original:", original, a.size)
           print("Marked:", marked, b.size)
@@ -139,51 +165,78 @@ jobs:
           import cv2
           import numpy as np
           from PIL import Image
-          from pathlib import Path
 
-          original = Path("original_path.txt").read_text().strip()
-          marked = Path("marked_path.txt").read_text().strip()
+          marked = open("marked_path.txt").read().strip()
 
-          img = np.array(Image.open(marked).convert("RGB"))
-          hsv = cv2.cvtColor(img, cv2.COLOR_RGB2HSV)
+          img = np.array(
+              Image.open(marked).convert("RGB")
+          )
+
+          hsv = cv2.cvtColor(
+              img,
+              cv2.COLOR_RGB2HSV
+          )
 
           lower1 = np.array([0, 35, 35])
           upper1 = np.array([15, 255, 255])
+
           lower2 = np.array([160, 35, 35])
           upper2 = np.array([180, 255, 255])
 
           mask1 = cv2.inRange(hsv, lower1, upper1)
           mask2 = cv2.inRange(hsv, lower2, upper2)
+
           mask = cv2.bitwise_or(mask1, mask2)
 
           kernel = np.ones((5, 5), np.uint8)
-          mask = cv2.dilate(mask, kernel, iterations=2)
+
+          mask = cv2.dilate(
+              mask,
+              kernel,
+              iterations=2
+          )
 
           cv2.imwrite("mask.png", mask)
 
-          ratio = np.count_nonzero(mask) / mask.size * 100
+          ratio = (
+              np.count_nonzero(mask) /
+              mask.size * 100
+          )
+
           print(f"Mask coverage: {ratio:.2f}%")
+
           if ratio == 0:
-              raise SystemExit("No red marking detected")
+              raise SystemExit(
+                  "No red marking detected in marked image."
+              )
           PY
 
       - name: Cache Python environment
-        id: cache-venv
         uses: actions/cache@v4
         with:
           path: ~/venv
           key: inpaint-venv-v1-${{ runner.os }}-py311
+
+      - name: Cache IOPaint models
+        uses: actions/cache@v4
+        with:
+          path: ~/models
+          key: inpaint-models-v1-${{ runner.os }}-iopaint160
 
       - name: Create virtual environment
         run: |
           if [ ! -d "$HOME/venv" ]; then
             python -m venv "$HOME/venv"
           fi
+
           echo "$HOME/venv/bin" >> "$GITHUB_PATH"
+
+          mkdir -p "$HOME/models"
 
       - name: Install IOPaint
         run: |
           source "$HOME/venv/bin/activate"
+
           pip install --upgrade pip
           pip install "iopaint==1.6.0"
 
@@ -198,8 +251,13 @@ jobs:
           p = Path(sys.argv[1])
           s = p.read_text()
 
-          old_original = "ModelManager(name=model, device=device)"
-          old_patched = "ModelManager(name=model, device=device, disable_nsfw=True)"
+          old_original = (
+              "ModelManager(name=model, device=device)"
+          )
+
+          old_patched = (
+              "ModelManager(name=model, device=device, disable_nsfw=True)"
+          )
 
           new = (
               "ModelManager(name=model, device=device, "
@@ -208,12 +266,19 @@ jobs:
 
           if new in s:
               print("Both PowerPaint arguments already patched")
+
           elif old_patched in s:
-              p.write_text(s.replace(old_patched, new, 1))
+              p.write_text(
+                  s.replace(old_patched, new, 1)
+              )
               print("Added sd_cpu_textencoder=False")
+
           elif old_original in s:
-              p.write_text(s.replace(old_original, new, 1))
+              p.write_text(
+                  s.replace(old_original, new, 1)
+              )
               print("Both PowerPaint arguments patched")
+
           else:
               raise SystemExit(
                   "Could not find expected ModelManager initialization"
@@ -221,7 +286,8 @@ jobs:
           PY
 
       - name: Prepare output directory
-        run: mkdir -p "$OUTPUT_DIR"
+        run: |
+          mkdir -p "$OUTPUT_DIR"
 
       - name: Run inpainting
         env:
@@ -232,51 +298,101 @@ jobs:
           source "$HOME/venv/bin/activate"
 
           ORIGINAL="$(cat original_path.txt)"
-          MODEL="$MODEL"
-          VERSIONS="$VERSIONS"
 
-          run_one() {
-            local model="$1"
-            local version="$2"
-            local output="$OUTPUT_DIR/${model}_v${version}"
+          if [ "$MODEL" = "all" ]; then
+            MODELS=(
+              lama_large_512px
+              big-lama
+              mat
+              zits
+              powerpaint
+            )
+          else
+            MODELS=("$MODEL")
+          fi
 
-            mkdir -p "$output"
+          for model in "${MODELS[@]}"; do
 
-            echo "Running $model version $version"
+            for version in $(seq 1 "$VERSIONS"); do
 
-            iopaint run \
-              --model "$model" \
-              --device cpu \
-              --image "$ORIGINAL" \
-              --mask mask.png \
-              --output "$output" \
-              --config "$HOME/iopaint-config"
+              OUTPUT="$OUTPUT_DIR/${model}_v${version}"
+
+              mkdir -p "$OUTPUT"
+
+              echo "=================================="
+              echo "Model: $model"
+              echo "Version: $version"
+              echo "=================================="
+
+              if [ "$model" = "powerpaint" ]; then
+
+                CONFIG="powerpaint_config.json"
+
+                python - "$CONFIG" "$version" "$POWERPAINT_STEPS" <<'PY'
+          import json
+          import sys
+
+          config_path = sys.argv[1]
+          version = int(sys.argv[2])
+          steps = int(sys.argv[3])
+
+          config = {
+              "powerpaint_task": "object-remove",
+              "prompt": "",
+              "negative_prompt": "",
+              "sd_steps": steps,
+              "sd_seed": 12345 + version,
+              "sd_guidance_scale": 7.5,
+              "sd_strength": 1.0,
+              "fitting_degree": 1.0
           }
 
-          case "$MODEL" in
-            all)
-              MODELS="lama_large_512px big-lama mat zits powerpaint"
-              ;;
-            *)
-              MODELS="$MODEL"
-              ;;
-          esac
+          with open(config_path, "w") as f:
+              json.dump(config, f, indent=2)
 
-          for model in $MODELS; do
-            for version in $(seq 1 "$VERSIONS"); do
-              if [ "$model" = "powerpaint" ]; then
-                echo "PowerPaint selected: ${POWERPAINT_STEPS} steps"
+          print(json.dumps(config, indent=2))
+          PY
+
+                iopaint run \
+                  --model "$model" \
+                  --device cpu \
+                  --image "$ORIGINAL" \
+                  --mask mask.png \
+                  --output "$OUTPUT" \
+                  --config "$CONFIG" \
+                  --model-dir "$HOME/models"
+
+              else
+
+                iopaint run \
+                  --model "$model" \
+                  --device cpu \
+                  --image "$ORIGINAL" \
+                  --mask mask.png \
+                  --output "$OUTPUT" \
+                  --model-dir "$HOME/models"
+
               fi
-              run_one "$model" "$version"
+
             done
+
           done
 
       - name: Encrypt output ZIP
         env:
           ZIP_PASSWORD: ${{ secrets.ZIP_PASSWORD }}
         run: |
-          sudo apt-get install -y p7zip-full
-          7z a -tzip output.zip "$OUTPUT_DIR/*" "-p$ZIP_PASSWORD" -mem=AES256
+          if [ -z "$ZIP_PASSWORD" ]; then
+            echo "Missing ZIP_PASSWORD GitHub Secret"
+            exit 1
+          fi
+
+          7z a \
+            -tzip \
+            output.zip \
+            "$OUTPUT_DIR" \
+            "-p$ZIP_PASSWORD" \
+            -mem=AES256
 
       - name: Upload output artifact
         uses: actions/upload-artifact@v4
