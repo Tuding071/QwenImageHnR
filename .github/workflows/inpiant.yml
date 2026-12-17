@@ -12,6 +12,7 @@ on:
           - mat
           - zits
           - powerpaint
+          - flux2-klein
           - all
         default: lama_large_512px
       versions:
@@ -29,7 +30,7 @@ on:
           - '50'
         default: '30'
       working_size:
-        description: PowerPaint working size in px (bigger = sharper but slower; 896 and 1024 are experimental)
+        description: PowerPaint / FLUX working size in px (bigger = sharper but slower; 896 and 1024 are experimental)
         type: choice
         options:
           - '512'
@@ -38,6 +39,33 @@ on:
           - '896'
           - '1024'
         default: '640'
+      flux_prompt_mode:
+        description: FLUX prompt - custom (the text below) or built-in (the app's own baked-in inpaint prompt)
+        type: choice
+        options:
+          - custom
+          - built-in
+        default: custom
+      flux_prompt:
+        description: FLUX prompt (used when custom). The default works for any photo.
+        type: string
+        default: Fill in the missing region of this photo so it looks like it was never there. Continue the surrounding scene naturally. Match the lighting, colors, perspective, texture, grain and sharpness of the neighboring areas, and extend existing patterns, edges and lines through the gap. Show only what would plausibly be there, the background, surface or scenery around it. Do not add new objects, people, text, logos, watermarks or paint marks. Photorealistic, sharp and detailed, with no blur, smearing or visible seams.
+      flux_steps:
+        description: FLUX steps (the model is made for 4, the app uses 8)
+        type: choice
+        options:
+          - '4'
+          - '8'
+          - '12'
+          - '16'
+        default: '8'
+      flux_precision:
+        description: FLUX number format (fp32 is much faster on CPU than bf16)
+        type: choice
+        options:
+          - fp32
+          - bf16
+        default: fp32
       make_smaller_first:
         description: Make the photo smaller first (the fill is made on the small photo, then brought back to full size)
         type: boolean
@@ -80,6 +108,11 @@ jobs:
       PP_SIZE: ${{ inputs.working_size }}
       SHRINK_TO: ${{ inputs.make_smaller_first && inputs.smaller_size || '' }}
       NEED_IOP: ${{ contains(fromJSON('["mat","zits","powerpaint","all"]'), inputs.model) }}
+      NEED_FLUX: ${{ inputs.model == 'flux2-klein' }}
+      FLUX_MODE: ${{ inputs.flux_prompt_mode }}
+      FLUX_PROMPT: ${{ inputs.flux_prompt }}
+      FLUX_STEPS: ${{ inputs.flux_steps }}
+      FLUX_PRECISION: ${{ inputs.flux_precision }}
     steps:
       - uses: actions/checkout@v4
 
@@ -105,7 +138,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/venv
-          key: inpaint-venv-${{ runner.os }}-${{ steps.py.outputs.python-version }}-${{ env.NEED_IOP }}-v3
+          key: inpaint-venv-${{ runner.os }}-${{ steps.py.outputs.python-version }}-${{ env.NEED_IOP }}-${{ env.NEED_FLUX }}-v4
 
       - name: Install packages
         if: steps.venv.outputs.cache-hit != 'true'
@@ -113,6 +146,13 @@ jobs:
           python -m venv ~/venv
           . ~/venv/bin/activate
           printf 'numpy<2\nopencv-python==4.10.0.84\nopencv-python-headless==4.10.0.84\n' > "$RUNNER_TEMP/c.txt"
+          if [ "$NEED_FLUX" = true ]; then
+            # FLUX needs a much newer diffusers than IOPaint allows, so it gets its own environment
+            pip install -q torch --index-url https://download.pytorch.org/whl/cpu
+            pip install -q numpy pillow opencv-python-headless termcolor einops diffusers transformers accelerate safetensors gguf huggingface_hub sentencepiece
+            python -c "import diffusers, transformers; print(diffusers.__version__, transformers.__version__)"
+            exit 0
+          fi
           pip install -q -c "$RUNNER_TEMP/c.txt" torch torchvision --index-url https://download.pytorch.org/whl/cpu
           pip install -q -c "$RUNNER_TEMP/c.txt" numpy pillow termcolor einops
           if [ "$NEED_IOP" = true ]; then
@@ -157,7 +197,7 @@ jobs:
           if [[ "$MODEL" == big-lama || "$MODEL" == all ]]; then
             get https://huggingface.co/okaris/simple-lama/resolve/main/big-lama.pt ~/models/big-lama.pt
           fi
-          if [[ "$MODEL" == lama_large_512px || "$MODEL" == all ]]; then
+          if [[ "$MODEL" == lama_large_512px || "$MODEL" == flux2-klein || "$MODEL" == all ]]; then
             # the app's own inpainting code (GPL-3.0), pinned to one commit; its model is fetched on first use
             BV="$RUNNER_TEMP/bv"
             git init -q "$BV" && cd "$BV"
@@ -166,13 +206,26 @@ jobs:
             git checkout -q FETCH_HEAD
             ln -s ~/models/fork "$BV/data/models"
             echo "BV_DIR=$BV" >> "$GITHUB_ENV"
+            if [ "$MODEL" = flux2-klein ] && [ "$FLUX_PRECISION" = fp32 ]; then
+              # the app hard-codes bf16, which is very slow on CPUs without native bf16
+              sed -i '/^class Flux2Klein/,$ s/torch\.bfloat16/torch.float32/g' "$BV/modules/inpaint/base.py"
+            fi
           fi
+          # the 8 GB text encoder (only for a custom FLUX prompt) is downloaded fresh each run: it would not fit the 10 GB cache
+          echo "HF_HOME=$RUNNER_TEMP/hf" >> "$GITHUB_ENV"
           # IOPaint downloads its models into the cached folder (skipped when already there)
           for m in mat zits powerpaint; do
             [[ "$MODEL" == "$m" || "$MODEL" == all ]] || continue
             name=$m; [ "$m" = powerpaint ] && name=Sanster/PowerPaint-V1-stable-diffusion-inpainting
             iopaint download --model "$name" --model-dir ~/models/iopaint || echo "::warning::download failed: $name"
           done
+
+      - name: Make room for FLUX (disk and swap)
+        if: env.NEED_FLUX == 'true'
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /opt/hostedtoolcache/CodeQL
+          sudo fallocate -l 8G /swapfile && sudo chmod 600 /swapfile && sudo mkswap /swapfile >/dev/null && sudo swapon /swapfile
+          free -h
 
       - name: Inpaint
         run: |
@@ -332,6 +385,38 @@ jobs:
                   return np.asarray(out).clip(0, 255).astype(np.uint8)
               return fill
 
+          def load_flux():
+              fb = fork_module()
+              cls = fb.INPAINTERS.module_dict["flux2-klein"]
+              fetch_files(cls)
+              inp = cls()
+              inp._load_model()
+              prompt = (os.environ.get("FLUX_PROMPT") or "").strip()
+              if os.environ.get("FLUX_MODE") == "custom" and prompt:
+                  # the app only ships one baked-in prompt; here we encode our own with the model's text encoder
+                  import gc, torch
+                  from transformers import Qwen2TokenizerFast, Qwen3ForCausalLM
+                  from modules.inpaint.flux_inpaint_pipeline import Flux2KleinInpaintPipeline
+                  src = "black-forest-labs/FLUX.2-klein-4B"
+                  tok = Qwen2TokenizerFast.from_pretrained(src, subfolder="tokenizer")
+                  enc = Qwen3ForCausalLM.from_pretrained(src, subfolder="text_encoder", torch_dtype=torch.bfloat16).eval()
+                  old = inp.prompt_embeds
+                  with torch.no_grad():
+                      emb = Flux2KleinInpaintPipeline._get_qwen3_prompt_embeds(
+                          enc, tok, prompt, dtype=old.dtype, device="cpu", max_sequence_length=int(old.shape[1]))
+                  print("Prompt embedding", tuple(emb.shape), "built-in one", tuple(old.shape), flush=True)
+                  inp.prompt_embeds = emb.to(device=old.device, dtype=old.dtype)
+                  del enc, tok
+                  gc.collect()
+              def fill(img, mask, version):
+                  import torch
+                  inp.params["max_resolution"]["value"] = int(FORK_CFG["size"])
+                  inp.params["step"]["value"] = int(os.environ.get("FLUX_STEPS") or 8)
+                  torch.manual_seed(41 + version)  # versions differ by seed
+                  out = inp._inpaint(np.ascontiguousarray(img), np.ascontiguousarray(mask))
+                  return np.asarray(out).clip(0, 255).astype(np.uint8)
+              return fill
+
           def load_big_lama(path):
               import torch
               model = torch.jit.load(path, map_location="cpu").eval()
@@ -396,7 +481,7 @@ jobs:
                   out = cv2.resize(out, (cw, ch), interpolation=cv2.INTER_LINEAR)
               return out, m, (x0, y0, x1, y1)
 
-          NAMES = ["lama_large_512px", "big-lama", "mat", "zits", "powerpaint"]
+          NAMES = ["lama_large_512px", "big-lama", "mat", "zits", "powerpaint"]  # flux2-klein is only run by itself
 
           def model_sizes(name, size):
               # processing size per model: MAT is made for 512 px, ZITS gets slow above about 1000 px
@@ -404,7 +489,7 @@ jobs:
                   return max(256, min(512, size // 3))
               if name == "zits":
                   return min(size, 1024)
-              if name == "powerpaint":  # the working size is chosen before the run
+              if name in ("powerpaint", "flux2-klein"):  # the working size is chosen before the run
                   return int(os.environ.get("PP_SIZE") or 640)
               return size
 
@@ -453,6 +538,7 @@ jobs:
                   "mat": lambda: load_cli("mat", "mat"),
                   "zits": lambda: load_cli("zits", "zits"),
                   "powerpaint": lambda: load_cli(POWERPAINT, "powerpaint"),
+                  "flux2-klein": load_flux,
               }
               ver = int(os.environ["VERSION"])  # this runner makes just this one version
               variants = [VARIANTS[ver - 1]]
@@ -484,11 +570,11 @@ jobs:
                       fill = loaders[name]()
                       for i, (size, grow) in enumerate(variants, ver):
                           size = model_sizes(name, size)
-                          if name == "lama_large_512px":
+                          if name in ("lama_large_512px", "flux2-klein"):
                               FORK_CFG["size"] = size  # the app's own code does the resizing
                               size = 0
                           mw = grow_mask(mask_w, grow)
-                          out, m, (x0, y0, x1, y1) = fill_crop(fill, work, mw, size, i, ctx, 1)
+                          out, m, (x0, y0, x1, y1) = fill_crop(fill, work, mw, size, i, 128 if name in ("powerpaint", "flux2-klein") else ctx, 1)
                           result = work.copy()
                           region = result[y0:y1, x0:x1]
                           region[m > 0] = out[m > 0]  # everything outside the mask stays untouched
