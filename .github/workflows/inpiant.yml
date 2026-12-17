@@ -25,7 +25,33 @@ on:
           - '15'
           - '20'
           - '30'
-        default: '20'
+          - '40'
+          - '50'
+        default: '30'
+      working_size:
+        description: PowerPaint working size in px (bigger = sharper but slower; 896 and 1024 are experimental)
+        type: choice
+        options:
+          - '512'
+          - '640'
+          - '768'
+          - '896'
+          - '1024'
+        default: '640'
+      make_smaller_first:
+        description: Make the photo smaller first (the fill is made on the small photo, then brought back to full size)
+        type: boolean
+        default: false
+      smaller_size:
+        description: Long side in px when making it smaller first
+        type: choice
+        options:
+          - '1280'
+          - '1600'
+          - '2048'
+          - '2560'
+          - '3200'
+        default: '1600'
 
 jobs:
   plan:
@@ -51,6 +77,8 @@ jobs:
       MODEL: ${{ inputs.model }}
       VERSION: ${{ matrix.v }}
       PP_STEPS: ${{ inputs.powerpaint_steps }}
+      PP_SIZE: ${{ inputs.working_size }}
+      SHRINK_TO: ${{ inputs.make_smaller_first && inputs.smaller_size || '' }}
       NEED_IOP: ${{ contains(fromJSON('["mat","zits","powerpaint","all"]'), inputs.model) }}
     steps:
       - uses: actions/checkout@v4
@@ -376,8 +404,8 @@ jobs:
                   return max(256, min(512, size // 3))
               if name == "zits":
                   return min(size, 1024)
-              if name == "powerpaint":  # Stable Diffusion 1.5 based: 512-640 px is the practical range on CPU
-                  return 640 if size >= 1024 else 512
+              if name == "powerpaint":  # the working size is chosen before the run
+                  return int(os.environ.get("PP_SIZE") or 640)
               return size
 
           def encode(rgb, ext, quality=None):
@@ -439,6 +467,16 @@ jobs:
               H, W = mask_o.shape
 
               work, mask_w, S, ctx = orig, mask_o, 1, 256
+              shrunk = False
+              limit = int(os.environ.get("SHRINK_TO") or 0)
+              if limit and max(H, W) > limit:
+                  # make the photo smaller first; the mark was found at full size, so it is just scaled down too
+                  k = limit / max(H, W)
+                  dim = (round(W * k), round(H * k))
+                  work = cv2.resize(orig, dim, interpolation=cv2.INTER_AREA)
+                  mask_w = (cv2.resize(mask_o, dim, interpolation=cv2.INTER_LINEAR) > 64).astype(np.uint8) * 255
+                  shrunk = True
+                  print(f"Working on a smaller copy: {W}x{H} -> {dim[0]}x{dim[1]}", flush=True)
 
               done, failed = 0, []
               for name in names:
@@ -454,6 +492,12 @@ jobs:
                           result = work.copy()
                           region = result[y0:y1, x0:x1]
                           region[m > 0] = out[m > 0]  # everything outside the mask stays untouched
+                          if shrunk:
+                              # bring it back to the original size, but only the filled area: everything else is the original
+                              up = cv2.resize(result, (W, H), interpolation=cv2.INTER_LANCZOS4)
+                              filled = cv2.resize(mw, (W, H), interpolation=cv2.INTER_LINEAR) > 127
+                              result = orig.copy()
+                              result[filled] = up[filled]
                           base = f"{name}_v{i:03d}"
                           save_like_original(os.path.join(outdir, "full", base + ext), result, ext, o_bytes)
                           save_preview(os.path.join(outdir, "preview", base + ".jpg"), result, mask_o)
