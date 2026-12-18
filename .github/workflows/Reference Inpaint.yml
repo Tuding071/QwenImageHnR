@@ -282,7 +282,7 @@ jobs:
           ONLY: ${{ inputs.only }}
         run: |
           cat > run.py <<'PY'
-          import os
+          import os, sys
           import numpy as np, cv2, torch
           from PIL import Image, ImageOps
           from diffusers import StableDiffusionInpaintPipeline, DPMSolverMultistepScheduler
@@ -362,34 +362,69 @@ jobs:
                       break
               return chosen
 
-          def get_mask(o, m):
-              d = np.abs(np.asarray(o, np.int16) - np.asarray(m, np.int16)).max(2)
-              k = (d > 28).astype(np.uint8) * 255
-              k = cv2.medianBlur(k, 5)
-              k = cv2.morphologyEx(k, cv2.MORPH_CLOSE, np.ones((9, 9), np.uint8))
-              cn, _ = cv2.findContours(k, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-              f = np.zeros_like(k)
-              cv2.drawContours(f, cn, -1, 255, -1)
-              n, lab, st, _ = cv2.connectedComponentsWithStats(f)
-              keep = np.zeros_like(f)
+          # marker colors the scribble app can paint with
+          APP_COLORS = [(255, 0, 0), (0, 224, 0), (0, 128, 255), (255, 255, 0), (255, 0, 255), (255, 255, 255), (0, 0, 0)]
+
+          def get_mask(orig, marked):
+              """Finds a semi-transparent scribble: a marked pixel is  o + alpha * (color - o)."""
+              h, w = orig.shape[:2]
+              diff = np.abs(orig.astype(np.int16) - marked.astype(np.int16)).max(axis=2)
+              seed = cv2.morphologyEx((diff > 24).astype(np.uint8), cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
+              ys, xs = np.nonzero(seed)
+              if len(xs) == 0:
+                  raise RuntimeError("No scribble found in the masked image")
+              x0, x1 = max(0, xs.min() - 16), min(w, xs.max() + 17)
+              y0, y1 = max(0, ys.min() - 16), min(h, ys.max() + 17)
+              o = orig[y0:y1, x0:x1].astype(np.float32)
+              b = marked[y0:y1, x0:x1].astype(np.float32)
+              seed = seed[y0:y1, x0:x1] > 0
+              best = None
+              for c in APP_COLORS:
+                  d = np.array(c, np.float32) - o
+                  den = (d * d).sum(axis=2)
+                  alpha = np.where(den > 300, ((b - o) * d).sum(axis=2) / np.maximum(den, 1), 0).clip(0, 1)
+                  resid = ((b - o - alpha[..., None] * d) ** 2).sum(axis=2)
+                  score = float(resid[seed].mean())
+                  if best is None or score < best[0]:
+                      best = (score, c, alpha)
+              _, color, alpha = best
+              strength = float(np.percentile(alpha[seed], 90))  # the stroke's real opacity
+              sub = ((alpha >= max(0.5 * strength, 0.12)) & (diff[y0:y1, x0:x1] > 12)).astype(np.uint8) * 255
+              sub = cv2.morphologyEx(sub, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
+              sub = cv2.morphologyEx(sub, cv2.MORPH_CLOSE, np.ones((5, 5), np.uint8))
+              n, lab, st, _ = cv2.connectedComponentsWithStats(sub, connectivity=8)
               for i in range(1, n):
-                  if st[i, cv2.CC_STAT_AREA] >= max(50, 0.0002 * f.size):
-                      keep[lab == i] = 255
-              return keep
+                  if st[i, cv2.CC_STAT_AREA] < 30:
+                      sub[lab == i] = 0
+              m = np.zeros((h, w), np.uint8)
+              m[y0:y1, x0:x1] = sub
+              share = (m > 0).mean()
+              if share == 0:
+                  raise RuntimeError("No scribble found in the masked image")
+              if share > 0.6:
+                  raise RuntimeError("Over 60% looks scribbled - are the two images the same photo?")
+              print(f"Marker color {color}, opacity about {strength:.0%}, mask covers {share:.1%} of the image", flush=True)
+              return m
 
           os.makedirs("results", exist_ok=True)
           for stem, op, mp in pairs:
-              o = load(op); m = load(mp)
-              if m.size != o.size:
-                  m = m.resize(o.size, Image.LANCZOS)
+              o = load(op)
+              m = load(mp)
               W, H = o.size
-              mask = get_mask(o, m)
-              if mask.max() == 0:
-                  print("no mask found for", stem); continue
+              if m.size != o.size:
+                  if abs(m.size[0] / m.size[1] - W / H) > 0.02:
+                      print(f"SKIP {stem}: the two images have different shapes", flush=True); continue
+                  print(f"{stem}: masked image size {m.size} != original {o.size}, resizing", flush=True)
+                  m = Image.fromarray(cv2.resize(np.asarray(m), (W, H), interpolation=cv2.INTER_AREA))
+              try:
+                  mask = get_mask(np.asarray(o), np.asarray(m))
+              except RuntimeError as ex:
+                  print(f"SKIP {stem}: {ex}", flush=True); continue
               if GROW > 0:
                   kz = 2 * GROW + 1
                   mask = cv2.dilate(mask, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (kz, kz)))
               ys, xs = np.where(mask > 0)
+              print(f"{stem}: mask bbox x {xs.min()}-{xs.max()}, y {ys.min()}-{ys.max()} (after grow)", flush=True)
               x0, x1, y0, y1 = xs.min(), xs.max() + 1, ys.min(), ys.max() + 1
               side = int(max(x1 - x0, y1 - y0) + 2 * MARGIN)
               side = min(max(side, 64), min(W, H))
@@ -422,19 +457,27 @@ jobs:
               base = np.asarray(oc).astype(np.float32)
               ext = ".png" if op.lower().endswith(".png") else ".jpg"
               od = f"results/{stem}"; os.makedirs(od, exist_ok=True)
+              if VER == 1:  # debug: what was detected and what SD received
+                  ov = np.asarray(o).copy().astype(np.float32)
+                  ov[mask > 0] = ov[mask > 0] * 0.4 + np.array([255, 0, 0]) * 0.6
+                  Image.fromarray(ov.astype(np.uint8)).save(f"{od}/_debug_mask_overlay.jpg", quality=85)
+                  ic.save(f"{od}/_debug_sd_input.jpg", quality=90); mc.save(f"{od}/_debug_sd_mask.png")
 
               for d in DEN:
                   gen = torch.Generator("cpu").manual_seed(SEED)
                   out = pipe(prompt=PROMPT, negative_prompt=NEG, image=ic, mask_image=mc,
                              ip_adapter_image_embeds=[ip], strength=d, num_inference_steps=STEPS,
                              guidance_scale=7.5, height=RES, width=RES, generator=gen).images[0]
+                  if VER == 1:
+                      out.save(f"{od}/_debug_sd_raw_d{d:.2f}.jpg", quality=90)
                   out = np.asarray(out.resize((side, side), Image.LANCZOS)).astype(np.float32)
                   comp = (out * al + base * (1 - al)).clip(0, 255).astype(np.uint8)
                   full = np.asarray(o).copy()
                   full[t:t + side, l:l + side] = comp
                   fn = f"{od}/v{VER:03d}_d{d:.2f}{ext}"
                   Image.fromarray(full).save(fn, quality=95)
-                  print("saved", fn)
+                  chg = np.abs(full.astype(np.int16) - np.asarray(o, np.int16)).max(2)
+                  print(f"saved {fn}  (changed pixels: {100.0 * (chg > 10).mean():.2f}% of image, mean change inside mask: {chg[mask > 0].mean():.1f})", flush=True)
           PY
           python3 run.py
 
