@@ -15,15 +15,15 @@ on:
         description: "Denoise values, comma separated (low = closer to original, high = freer)"
         default: "0.6,0.8,1.0"
       ref_mode:
-        description: "Reference mode"
+        description: "Reference mode (auto = best crops of the references, all = every whole reference)"
         type: choice
         default: auto
         options:
           - auto
           - all
       top_n:
-        description: "Auto mode: how many best matching references to use"
-        default: "2"
+        description: "Auto mode: how many best matching reference crops to use"
+        default: "6"
       ref_strength:
         description: "Reference strength (IP-Adapter scale 0-1)"
         default: "0.7"
@@ -222,13 +222,63 @@ jobs:
           def emb(im):
               return pipe.encode_image(im, "cpu", 1)[0].float()
 
-          ref_emb, ref_names = [], []
+          def emb_many(ims):
+              out = []
+              for i in range(0, len(ims), 16):
+                  out.append(emb(ims[i:i + 16]))
+              return torch.cat(out)
+
+          # tile every reference into square crops at 3 scales; embed them all
+          ref_emb, meta, full_idx = [], [], []
           for p in refs:
               try:
-                  ref_emb.append(emb(load(p))); ref_names.append(os.path.basename(p))
+                  im = load(p)
+                  im.thumbnail((1024, 1024), Image.LANCZOS)
+                  w, h = im.size
+                  m0 = min(w, h)
+                  boxes = []
+                  for frac in (1.0, 0.6, 0.4):
+                      sd = max(64, int(m0 * frac)); sd = min(sd, m0)
+                      st = max(1, sd // 2)
+                      xs = list(range(0, w - sd + 1, st)); ys = list(range(0, h - sd + 1, st))
+                      if xs[-1] != w - sd: xs.append(w - sd)
+                      if ys[-1] != h - sd: ys.append(h - sd)
+                      boxes += [(x, y, x + sd, y + sd) for y in ys for x in xs]
+                  e = emb_many([im.crop(b) for b in boxes])
+                  for b, v in zip(boxes, e):
+                      meta.append((os.path.basename(p), b, w, h))
+                      ref_emb.append(v)
+                  # whole image (squashed to a square) for the "all" mode
+                  full_idx.append(len(ref_emb))
+                  ref_emb.append(emb(im.resize((224, 224), Image.LANCZOS))[0])
+                  meta.append((os.path.basename(p), (0, 0, w, h), w, h))
               except Exception as ex:
                   print("skip reference", p, ex)
-          R = torch.nn.functional.normalize(torch.cat(ref_emb), dim=-1)
+          print(f"{len(ref_emb)} reference crops embedded")
+          R = torch.nn.functional.normalize(torch.stack(ref_emb), dim=-1)
+
+          def pick(sims, n):
+              order = sims.argsort(descending=True).tolist()
+              chosen = []
+              for i in order:
+                  if i in full_idx:
+                      continue
+                  nm, b, _, _ = meta[i]
+                  ok = True
+                  for j in chosen:
+                      nm2, b2, _, _ = meta[j]
+                      if nm2 != nm:
+                          continue
+                      ix = max(0, min(b[2], b2[2]) - max(b[0], b2[0])); iy = max(0, min(b[3], b2[3]) - max(b[1], b2[1]))
+                      inter = ix * iy
+                      un = (b[2]-b[0])*(b[3]-b[1]) + (b2[2]-b2[0])*(b2[3]-b2[1]) - inter
+                      if inter / un > 0.4:
+                          ok = False; break
+                  if ok:
+                      chosen.append(i)
+                  if len(chosen) >= n:
+                      break
+              return chosen
 
           def get_mask(o, m):
               d = np.abs(np.asarray(o, np.int16) - np.asarray(m, np.int16)).max(2)
@@ -272,11 +322,14 @@ jobs:
               q = torch.nn.functional.normalize(emb(Image.fromarray(ctx)), dim=-1)
               sims = (R @ q.T).squeeze(1)
               if MODE == "all":
-                  idx = list(range(len(ref_emb)))
+                  idx = full_idx
               else:
-                  idx = sims.topk(min(TOPN, len(ref_emb))).indices.tolist()
-              print(stem, "references used:", [(ref_names[i], round(float(sims[i]), 3)) for i in idx[:10]])
-              pos = torch.cat([ref_emb[i] for i in idx]).mean(0, keepdim=True)
+                  idx = pick(sims, TOPN)
+              print(stem, "reference parts used:")
+              for i in idx[:20]:
+                  nm, b, w_, h_ = meta[i]
+                  print("   ", nm, "box", b, "of", (w_, h_), "score", round(float(sims[i]), 3))
+              pos = torch.stack([ref_emb[i] for i in idx]).mean(0, keepdim=True)
               ip = torch.stack([torch.zeros_like(pos), pos])  # (2,1,D): negative + positive
 
               ic = oc.resize((RES, RES), Image.LANCZOS)
