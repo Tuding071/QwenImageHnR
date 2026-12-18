@@ -1,0 +1,380 @@
+name: Qwen Image Edit
+
+on:
+  workflow_dispatch:
+    inputs:
+      prompt:
+        description: What to change (describe it clearly, e.g. "remove the man on the left" or "make the sky a sunset")
+        type: string
+        required: true
+      negative_prompt:
+        description: What to avoid
+        type: string
+        default: blurry, low quality, distorted, deformed, extra objects, text, watermark
+      mode:
+        description: only-described = change just the described parts and keep the rest of the photo as it is; whole-image = let the model redraw everything
+        type: choice
+        options:
+          - only-described
+          - whole-image
+        default: only-described
+      change_sensitivity:
+        description: only-described mode - how small a change still counts (high keeps more of the model's changes)
+        type: choice
+        options:
+          - low
+          - medium
+          - high
+        default: medium
+      steps:
+        description: Sampling steps (each one takes minutes on CPU)
+        type: choice
+        options:
+          - '10'
+          - '15'
+          - '20'
+          - '30'
+          - '40'
+        default: '20'
+      cfg_scale:
+        description: How strictly to follow the prompt
+        type: choice
+        options:
+          - '3.0'
+          - '4.0'
+          - '5.0'
+          - '6.0'
+          - '7.0'
+        default: '6.0'
+      size:
+        description: Working size in px (long side). Bigger = sharper but much slower
+        type: choice
+        options:
+          - '512'
+          - '640'
+          - '768'
+          - '896'
+          - '1024'
+        default: '768'
+      output_size:
+        description: original = bring the result back to your photo's size, as-generated = keep the working size
+        type: choice
+        options:
+          - original
+          - as-generated
+        default: original
+      versions:
+        description: How many versions (1-10), each one runs on its own runner (a version can take hours)
+        type: string
+        default: '1'
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.m.outputs.matrix }}
+    steps:
+      - id: m
+        env:
+          VERSIONS: ${{ inputs.versions }}
+          PROMPT: ${{ inputs.prompt }}
+        run: |
+          [[ "$VERSIONS" =~ ^([1-9]|10)$ ]] || { echo "Versions must be 1-10"; exit 1; }
+          [ -n "${PROMPT//[[:space:]]/}" ] || { echo "Write a prompt"; exit 1; }
+          echo "matrix={\"v\":[$(seq -s, 1 "$VERSIONS")]}" >> "$GITHUB_OUTPUT"
+
+  run:
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    env:
+      VERSION: ${{ matrix.v }}
+      PROMPT: ${{ inputs.prompt }}
+      NEG: ${{ inputs.negative_prompt }}
+      MODE: ${{ inputs.mode }}
+      SENS: ${{ inputs.change_sensitivity }}
+      STEPS: ${{ inputs.steps }}
+      CFG: ${{ inputs.cfg_scale }}
+      SIZE: ${{ inputs.size }}
+      OUTPUT_SIZE: ${{ inputs.output_size }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Unlock the zip in the qwen folder
+        env:
+          ZIP_PASSWORD: ${{ secrets.ZIP_PASSWORD }}
+        run: |
+          [ -n "$ZIP_PASSWORD" ] || { echo "Add the ZIP_PASSWORD secret"; exit 1; }
+          echo "TAG=v$(printf %03d "$VERSION")" >> "$GITHUB_ENV"
+          shopt -s nullglob nocaseglob
+          ZIPS=(qwen/*.zip)
+          [ ${#ZIPS[@]} -eq 1 ] || { echo "Put exactly one zip in the qwen folder (found ${#ZIPS[@]})"; exit 1; }
+          7z x -y -p"$ZIP_PASSWORD" -o"$RUNNER_TEMP/in" "${ZIPS[0]}" >/dev/null 2>&1 || { echo "Unzip failed (wrong password?)"; exit 1; }
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Prepare the images and the prompt
+        run: |
+          pip install -q numpy pillow opencv-python-headless
+          python - <<'PY'
+          import os, re
+          from PIL import Image, ImageOps
+
+          tmp = os.environ["RUNNER_TEMP"]
+          size = int(os.environ["SIZE"])
+          exts = (".png", ".jpg", ".jpeg", ".webp", ".bmp")
+          files = [os.path.join(r, f) for r, _, fs in os.walk(tmp + "/in") for f in fs
+                   if f.lower().endswith(exts) and not f.startswith(".")]
+          natural = lambda p: [int(t) if t.isdigit() else t.lower() for t in re.split(r"(\d+)", os.path.basename(p))]
+          files.sort(key=natural)
+          if not files:
+              raise SystemExit("No image found in the zip")
+          os.makedirs(tmp + "/work", exist_ok=True)
+
+          def load(p):
+              return ImageOps.exif_transpose(Image.open(p)).convert("RGB")
+
+          main = load(files[0])
+          w, h = main.size
+          k = size / max(w, h)
+          W = max(32, round(w * k / 32) * 32)
+          H = max(32, round(h * k / 32) * 32)
+          main.resize((W, H), Image.LANCZOS).save(tmp + "/work/ref_00.png")
+          for i, f in enumerate(files[1:], 1):
+              im = load(f)
+              k = size / max(im.size)
+              im.resize((max(32, round(im.width * k)), max(32, round(im.height * k))), Image.LANCZOS).save(f"{tmp}/work/ref_{i:02d}.png")
+
+          prompt = os.environ["PROMPT"].strip()
+          if os.environ["MODE"] == "only-described":
+              prompt = (prompt.rstrip(". ") + ". Change only what the instruction above describes. Keep everything else in the image "
+                        "exactly the same: the same composition, background, objects, people, faces, lighting, colors and sharpness.")
+          open(tmp + "/work/prompt.txt", "w").write(prompt)
+
+          with open(os.environ["GITHUB_ENV"], "a") as f:
+              f.write(f"W={W}\nH={H}\nORIG={files[0]}\n")
+          print(f"Main image: {os.path.basename(files[0])} {w}x{h} -> working size {W}x{H}; {len(files) - 1} extra reference image(s)")
+          PY
+
+      - name: CPU type (for the cache key)
+        id: cpu
+        run: echo "id=$(grep -m1 '^flags' /proc/cpuinfo | sha256sum | cut -c1-12)" >> "$GITHUB_OUTPUT"
+
+      - name: Restore cached sd-cli
+        id: sdcache
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/sdbin
+          key: sd-cli-${{ runner.os }}-${{ steps.cpu.outputs.id }}-v1
+
+      - name: Build stable-diffusion.cpp
+        if: steps.sdcache.outputs.cache-hit != 'true'
+        run: |
+          git clone --depth 1 --recursive --shallow-submodules https://github.com/leejet/stable-diffusion.cpp "$RUNNER_TEMP/sd"
+          cmake -S "$RUNNER_TEMP/sd" -B "$RUNNER_TEMP/sd/build" -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF
+          cmake --build "$RUNNER_TEMP/sd/build" --target sd-cli -j"$(nproc)"
+          mkdir -p ~/sdbin
+          cp "$(find "$RUNNER_TEMP/sd/build" -type f -name sd-cli | head -n1)" ~/sdbin/
+
+      - name: Save sd-cli to cache
+        if: steps.sdcache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/sdbin
+          key: ${{ steps.sdcache.outputs.cache-primary-key }}
+
+      - name: Download models (about 11 GB, too big for the cache)
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /opt/hostedtoolcache/CodeQL
+          mkdir "$RUNNER_TEMP/models" && cd "$RUNNER_TEMP/models"
+          HF=https://huggingface.co
+          get() { curl -fL --retry 5 -o "$1" "$2"; }
+          get dit.gguf $HF/unsloth/Qwen-Image-2.1-GGUF/resolve/main/qwen-image-2.1-Q4_K_M.gguf
+          get llm.gguf $HF/unsloth/Qwen3-VL-8B-Instruct-GGUF/resolve/main/Qwen3-VL-8B-Instruct-UD-Q4_K_XL.gguf
+          get mmproj.gguf $HF/Qwen/Qwen3-VL-8B-Instruct-GGUF/resolve/main/mmproj-Qwen3VL-8B-Instruct-F16.gguf
+          get vae.safetensors $HF/unsloth/Qwen-Image-2.1-FP8/resolve/main/vae/qwen_image_2.1_vae_bf16.safetensors
+
+      - name: Edit
+        run: |
+          mkdir "$RUNNER_TEMP/out"
+          M="$RUNNER_TEMP/models"
+          REFS=()
+          for f in "$RUNNER_TEMP"/work/ref_*.png; do REFS+=(-r "$f"); done
+          set -o pipefail
+          ~/sdbin/sd-cli \
+            --diffusion-model "$M/dit.gguf" \
+            --llm "$M/llm.gguf" \
+            --llm_vision "$M/mmproj.gguf" \
+            --vae "$M/vae.safetensors" \
+            "${REFS[@]}" \
+            -p "$(cat "$RUNNER_TEMP/work/prompt.txt")" \
+            -n "$NEG" \
+            -W "$W" -H "$H" \
+            --steps "$STEPS" --cfg-scale "$CFG" --sampling-method euler \
+            --diffusion-fa --mmap \
+            -s $((41 + VERSION)) \
+            -o "$RUNNER_TEMP/out/raw.png" 2>&1 \
+            | tee "$RUNNER_TEMP/log.txt" \
+            | stdbuf -oL tr '\r' '\n' \
+            | { grep --line-buffered -oE '[0-9]+/[0-9]+ - [0-9.]+ *(s/it|it/s)' || true; }
+          [ -s "$RUNNER_TEMP/out/raw.png" ] || { tail -40 "$RUNNER_TEMP/log.txt"; exit 1; }
+
+      - name: Finish (keep only the described change, size and format like the original)
+        run: |
+          python - <<'PY'
+          import io, os
+          import cv2
+          import numpy as np
+          from PIL import Image, ImageOps
+
+          tmp = os.environ["RUNNER_TEMP"]
+          ver = int(os.environ["VERSION"])
+          mode, out_size, sens = os.environ["MODE"], os.environ["OUTPUT_SIZE"], os.environ["SENS"]
+          orig_path = os.environ["ORIG"]
+          ext = os.path.splitext(orig_path)[1].lower()
+          o_bytes = os.path.getsize(orig_path)
+
+          orig = np.array(ImageOps.exif_transpose(Image.open(orig_path)).convert("RGB"))
+          ref = np.array(Image.open(tmp + "/work/ref_00.png").convert("RGB"))
+          raw = np.array(Image.open(tmp + "/out/raw.png").convert("RGB"))
+          H0, W0 = orig.shape[:2]
+          if raw.shape != ref.shape:
+              raw = cv2.resize(raw, (ref.shape[1], ref.shape[0]), interpolation=cv2.INTER_LANCZOS4)
+
+          if out_size == "original":
+              base = orig
+              up = cv2.resize(raw, (W0, H0), interpolation=cv2.INTER_LANCZOS4)
+          else:
+              base, up = ref, raw
+          th, tw = base.shape[:2]
+
+          os.makedirs(tmp + "/outd/full", exist_ok=True)
+          os.makedirs(tmp + "/outd/preview", exist_ok=True)
+          name = f"qwen_v{ver:03d}"
+          result = up
+          if mode == "only-described":
+              # the model redraws the whole picture; keep its pixels only where it really changed something
+              a = cv2.GaussianBlur(ref, (0, 0), 1.5).astype(np.int16)
+              b = cv2.GaussianBlur(raw, (0, 0), 1.5).astype(np.int16)
+              d = np.abs(a - b).max(axis=2)
+              m = (d > {"high": 10, "medium": 20, "low": 32}[sens]).astype(np.uint8)
+              m = cv2.morphologyEx(m, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
+              m = cv2.morphologyEx(m, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9)))
+              n, lab, stats, _ = cv2.connectedComponentsWithStats(m)
+              keep = np.zeros(n, np.uint8)
+              for i in range(1, n):
+                  keep[i] = stats[i, cv2.CC_STAT_AREA] >= 0.0005 * m.size
+              m = keep[lab]
+              if m.sum() == 0:
+                  print("::warning::The model changed nothing noticeable (try sensitivity high, or describe the change more clearly). Writing the original.")
+                  result = base
+                  alpha = np.zeros(base.shape[:2], np.float32)
+              else:
+                  long_side = max(m.shape)
+                  g = max(4, round(0.01 * long_side))
+                  m = cv2.dilate(m, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * g + 1, 2 * g + 1)))
+                  alpha = cv2.GaussianBlur(m.astype(np.float32), (0, 0), max(2.0, 0.012 * long_side))
+                  alpha = cv2.resize(alpha, (tw, th), interpolation=cv2.INTER_LINEAR)[..., None]
+                  result = (base * (1 - alpha) + up * alpha).round().clip(0, 255).astype(np.uint8)
+              Image.fromarray((np.squeeze(alpha) * 255).astype(np.uint8)).resize((max(1, tw // 4), max(1, th // 4))).save(f"{tmp}/outd/preview/{name}_changed-area.png")
+
+          def encode(rgb, e, q=None):
+              buf = io.BytesIO()
+              im = Image.fromarray(rgb)
+              if e in (".jpg", ".jpeg"):
+                  im.save(buf, "JPEG", quality=q or 95, optimize=True)
+              elif e == ".webp":
+                  im.save(buf, "WEBP", quality=q or 95)
+              else:
+                  im.save(buf, "PNG" if e != ".bmp" else "BMP", optimize=e != ".bmp")
+              return buf.getvalue()
+
+          data = encode(result, ext)
+          if ext in (".jpg", ".jpeg", ".webp"):  # same format and about the same file size as the original
+              for q in (95, 92, 90, 87, 85, 82, 80, 75, 70, 65, 60):
+                  data = encode(result, ext, q)
+                  if len(data) <= o_bytes * 1.05:
+                      break
+          open(f"{tmp}/outd/full/{name}{ext}", "wb").write(data)
+
+          p = result
+          if max(p.shape[:2]) > 1600:
+              s = 1600 / max(p.shape[:2])
+              p = cv2.resize(p, (round(p.shape[1] * s), round(p.shape[0] * s)), interpolation=cv2.INTER_AREA)
+          Image.fromarray(p).save(f"{tmp}/outd/preview/{name}.jpg", "JPEG", quality=85, optimize=True)
+          print("Saved", name)
+          PY
+
+      - name: Lock this version
+        env:
+          ZIP_PASSWORD: ${{ secrets.ZIP_PASSWORD }}
+        run: |
+          cd "$RUNNER_TEMP/outd"
+          7z a -tzip -mem=AES256 -mx=0 -p"$ZIP_PASSWORD" "$GITHUB_WORKSPACE/full-$TAG.zip" ./full/* >/dev/null
+          7z a -tzip -mem=AES256 -mx=0 -p"$ZIP_PASSWORD" "$GITHUB_WORKSPACE/preview-$TAG.zip" ./preview/* >/dev/null
+
+      # the full-size result of this version only: download it once you picked a favourite
+      - uses: actions/upload-artifact@v4
+        with:
+          name: full-${{ env.TAG }}
+          path: full-${{ env.TAG }}.zip
+          retention-days: 1
+          compression-level: 0
+          if-no-files-found: error
+
+      # small copy, collected into one artifact by the last job
+      - uses: actions/upload-artifact@v4
+        with:
+          name: preview-${{ env.TAG }}
+          path: preview-${{ env.TAG }}.zip
+          retention-days: 1
+          compression-level: 0
+          if-no-files-found: error
+
+  collect:
+    needs: [plan, run]
+    if: ${{ !cancelled() && needs.plan.result == 'success' }}
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: preview-v*
+          path: parts
+
+      - name: Put all previews in one locked zip
+        env:
+          ZIP_PASSWORD: ${{ secrets.ZIP_PASSWORD }}
+        run: |
+          mkdir all
+          n=0
+          for z in parts/*/preview-v*.zip; do
+            [ -f "$z" ] || continue
+            7z x -y -p"$ZIP_PASSWORD" -oall "$z" >/dev/null && n=$((n+1))
+          done
+          [ "$n" -gt 0 ] || { echo "No version finished - see the failed runs above"; exit 1; }
+          echo "$n versions collected"
+          7z a -tzip -mem=AES256 -mx=0 -p"$ZIP_PASSWORD" previews-all.zip ./all/* >/dev/null
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: previews-all
+          path: previews-all.zip
+          retention-days: 1
+          compression-level: 0
+          if-no-files-found: error
+
+      - name: Remove the per-version preview artifacts (they are inside previews-all now)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        continue-on-error: true
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts" --paginate \
+            -q '.artifacts[] | select(.name | startswith("preview-v")) | .id' |
+          while read -r id; do gh api -X DELETE "repos/$GITHUB_REPOSITORY/actions/artifacts/$id" >/dev/null; done
