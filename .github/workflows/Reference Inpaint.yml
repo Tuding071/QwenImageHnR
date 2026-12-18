@@ -59,6 +59,7 @@ permissions:
 
 env:
   HF_MODELS_KEY: hf-sd15inpaint-ipadapter-v1
+  PYTHONUNBUFFERED: "1"
 
 jobs:
   setup:
@@ -107,8 +108,119 @@ jobs:
               "models/image_encoder/config.json", "models/image_encoder/model.safetensors"])
           PY
 
-  run:
+  embed:
     needs: setup
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      ZIP_PASSWORD: ${{ secrets.ZIP_PASSWORD }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Restore models
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.cache/huggingface
+          key: ${{ env.HF_MODELS_KEY }}
+
+      - name: Install
+        run: |
+          pip install -q torch --index-url https://download.pytorch.org/whl/cpu
+          pip install -q transformers safetensors huggingface_hub pillow numpy
+          command -v 7z >/dev/null || sudo apt-get install -y -q p7zip-full
+
+      - name: Open reference zips
+        run: |
+          shopt -s nullglob
+          mkdir -p work/refs
+          n=0
+          for z in References/*.zip References/*.7z; do
+            n=$((n+1)); 7z x -p"$ZIP_PASSWORD" -y -o"work/refs/z$n" "$z" > /dev/null
+          done
+          [ "$n" -gt 0 ] || { echo "No zip found in References/"; exit 1; }
+
+      - name: Embed reference crops (once for all versions)
+        run: |
+          cat > embed.py <<'PY'
+          import os, torch
+          from PIL import Image, ImageOps
+          from transformers import CLIPVisionModelWithProjection, CLIPImageProcessor
+
+          torch.set_num_threads(os.cpu_count() or 4)
+          EXT = (".jpg", ".jpeg", ".png", ".webp", ".bmp")
+          proc = CLIPImageProcessor.from_pretrained("stable-diffusion-v1-5/stable-diffusion-inpainting", subfolder="feature_extractor")
+          enc = CLIPVisionModelWithProjection.from_pretrained("h94/IP-Adapter", subfolder="models/image_encoder", torch_dtype=torch.float32).eval()
+
+          @torch.no_grad()
+          def emb(ims):
+              px = proc(images=ims, return_tensors="pt").pixel_values
+              return enc(px).image_embeds.float()
+
+          def positions(n, sd):
+              step = max(1, sd)
+              xs = list(range(0, n - sd + 1, step))
+              last = n - sd
+              if not xs:
+                  xs = [0]
+              if xs[-1] != last:
+                  if last - xs[-1] < step // 3:
+                      xs[-1] = last
+                  else:
+                      xs.append(last)
+              return xs
+
+          refs = []
+          for dp, _, fs in os.walk("work/refs"):
+              if "__MACOSX" in dp:
+                  continue
+              refs += [os.path.join(dp, f) for f in fs if f.lower().endswith(EXT) and not f.startswith(".")]
+          refs.sort()
+          print(len(refs), "reference images", flush=True)
+
+          embs, meta, full_idx = [], [], []
+          for k, p in enumerate(refs, 1):
+              try:
+                  im = ImageOps.exif_transpose(Image.open(p)).convert("RGB")
+                  im.thumbnail((1024, 1024), Image.LANCZOS)
+                  w, h = im.size
+                  m0 = min(w, h)
+                  boxes = []
+                  for frac in (1.0, 0.5, 0.33):
+                      sd = min(m0, max(64, int(m0 * frac)))
+                      boxes += [(x, y, x + sd, y + sd) for y in positions(h, sd) for x in positions(w, sd)]
+                  crops = [im.crop(b) for b in boxes] + [im.resize((224, 224), Image.LANCZOS)]
+                  out = []
+                  for i in range(0, len(crops), 8):
+                      out.append(emb(crops[i:i + 8]))
+                  out = torch.cat(out)
+                  for b, v in zip(boxes, out[:-1]):
+                      meta.append([os.path.basename(p), list(b), w, h]); embs.append(v)
+                  full_idx.append(len(embs))
+                  meta.append([os.path.basename(p), [0, 0, w, h], w, h]); embs.append(out[-1])
+                  print(f"[{k}/{len(refs)}] {os.path.basename(p)}: {len(boxes)} crops", flush=True)
+              except Exception as ex:
+                  print("skip reference", p, ex, flush=True)
+          torch.save({"emb": torch.stack(embs), "meta": meta, "full_idx": full_idx}, "refs.pt")
+          print("saved", len(embs), "embeddings", flush=True)
+          PY
+          python3 embed.py
+
+      - name: Encrypt embeddings
+        run: 7z a -tzip -mem=AES256 -p"$ZIP_PASSWORD" refs-emb.zip refs.pt > /dev/null
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: refs-emb
+          path: refs-emb.zip
+          retention-days: 1
+          compression-level: 0
+
+  run:
+    needs: [setup, embed]
     runs-on: ubuntu-latest
     timeout-minutes: 350
     strategy:
@@ -140,17 +252,20 @@ jobs:
       - name: Open encrypted zips
         run: |
           shopt -s nullglob
-          mkdir -p work/edit work/refs
+          mkdir -p work/edit
           n=0
           for z in ToBeEdit/*.zip ToBeEdit/*.7z; do
             n=$((n+1)); 7z x -p"$ZIP_PASSWORD" -y -o"work/edit/z$n" "$z" > /dev/null
           done
           [ "$n" -gt 0 ] || { echo "No zip found in ToBeEdit/"; exit 1; }
-          n=0
-          for z in References/*.zip References/*.7z; do
-            n=$((n+1)); 7z x -p"$ZIP_PASSWORD" -y -o"work/refs/z$n" "$z" > /dev/null
-          done
-          [ "$n" -gt 0 ] || { echo "No zip found in References/"; exit 1; }
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: refs-emb
+          path: refemb
+
+      - name: Open reference embeddings
+        run: 7z x -p"$ZIP_PASSWORD" -y -owork/refemb refemb/refs-emb.zip > /dev/null
 
       - name: Inpaint
         env:
@@ -203,12 +318,9 @@ jobs:
               else:
                   origs[s] = p
           pairs = [(s, origs[s], masked[s]) for s in sorted(origs) if s in masked and (not ONLY or s == ONLY)]
-          refs = imgs("work/refs")
           if not pairs:
               raise SystemExit("No Name + Name_masked pairs found")
-          if not refs:
-              raise SystemExit("No reference images found")
-          print(f"v{VER}: {len(pairs)} image(s), {len(refs)} reference(s), seed {SEED}")
+          print(f"v{VER}: {len(pairs)} image(s), seed {SEED}", flush=True)
 
           pipe = StableDiffusionInpaintPipeline.from_pretrained(
               "stable-diffusion-v1-5/stable-diffusion-inpainting",
@@ -222,40 +334,10 @@ jobs:
           def emb(im):
               return pipe.encode_image(im, "cpu", 1)[0].float()
 
-          def emb_many(ims):
-              out = []
-              for i in range(0, len(ims), 16):
-                  out.append(emb(ims[i:i + 16]))
-              return torch.cat(out)
-
-          # tile every reference into square crops at 3 scales; embed them all
-          ref_emb, meta, full_idx = [], [], []
-          for p in refs:
-              try:
-                  im = load(p)
-                  im.thumbnail((1024, 1024), Image.LANCZOS)
-                  w, h = im.size
-                  m0 = min(w, h)
-                  boxes = []
-                  for frac in (1.0, 0.6, 0.4):
-                      sd = max(64, int(m0 * frac)); sd = min(sd, m0)
-                      st = max(1, sd // 2)
-                      xs = list(range(0, w - sd + 1, st)); ys = list(range(0, h - sd + 1, st))
-                      if xs[-1] != w - sd: xs.append(w - sd)
-                      if ys[-1] != h - sd: ys.append(h - sd)
-                      boxes += [(x, y, x + sd, y + sd) for y in ys for x in xs]
-                  e = emb_many([im.crop(b) for b in boxes])
-                  for b, v in zip(boxes, e):
-                      meta.append((os.path.basename(p), b, w, h))
-                      ref_emb.append(v)
-                  # whole image (squashed to a square) for the "all" mode
-                  full_idx.append(len(ref_emb))
-                  ref_emb.append(emb(im.resize((224, 224), Image.LANCZOS))[0])
-                  meta.append((os.path.basename(p), (0, 0, w, h), w, h))
-              except Exception as ex:
-                  print("skip reference", p, ex)
-          print(f"{len(ref_emb)} reference crops embedded")
-          R = torch.nn.functional.normalize(torch.stack(ref_emb), dim=-1)
+          D = torch.load("work/refemb/refs.pt")
+          ref_emb, meta, full_idx = D["emb"], D["meta"], set(D["full_idx"])
+          print(f"{len(ref_emb)} reference crops loaded", flush=True)
+          R = torch.nn.functional.normalize(ref_emb, dim=-1)
 
           def pick(sims, n):
               order = sims.argsort(descending=True).tolist()
@@ -322,14 +404,14 @@ jobs:
               q = torch.nn.functional.normalize(emb(Image.fromarray(ctx)), dim=-1)
               sims = (R @ q.T).squeeze(1)
               if MODE == "all":
-                  idx = full_idx
+                  idx = sorted(full_idx)
               else:
                   idx = pick(sims, TOPN)
               print(stem, "reference parts used:")
               for i in idx[:20]:
                   nm, b, w_, h_ = meta[i]
                   print("   ", nm, "box", b, "of", (w_, h_), "score", round(float(sims[i]), 3))
-              pos = torch.stack([ref_emb[i] for i in idx]).mean(0, keepdim=True)
+              pos = ref_emb[idx].mean(0, keepdim=True)
               ip = torch.stack([torch.zeros_like(pos), pos])  # (2,1,D): negative + positive
 
               ic = oc.resize((RES, RES), Image.LANCZOS)
