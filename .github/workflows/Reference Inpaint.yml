@@ -1,21 +1,46 @@
 name: Reference Inpaint
 
 # Repo layout:
-#   ToBeEdit/*.zip    encrypted zips containing Pic1.jpg + Pic1_masked.jpg (any extension, same name + "_masked")
-#   References/*.zip  encrypted zips (as many as you want, each under 25MB) containing the reference images
-# Secret: ZIP_PASSWORD (used to open the zips and to encrypt the result)
+#   ToBeEdit/*.zip    encrypted zips containing Pic1.png (photo) + Pic1_masked.png (white = area to edit)
+#   References/*.zip  OPTIONAL encrypted zips with reference images (no zip = references are skipped)
+# Secrets: ZIP_PASSWORD (opens the zips, encrypts the result)
+#          CIVITAI_TOKEN (optional, only a fallback if the torrent download of the coco model fails)
 
 on:
   workflow_dispatch:
     inputs:
       versions:
         description: "Number of versions (seeds), 1-100"
-        default: "4"
+        default: "2"
       denoise:
-        description: "Denoise values, comma separated (low = closer to original, high = freer)"
+        description: "Denoise values, comma separated (low = stays close to the photo, 1.0 = free redraw from your prompt)"
         default: "0.8,1.0"
+      engine:
+        description: "Model: coco-sdxl = coco style NoobAI XL v6.0 (prompts, heavy on CPU), sd15-inpaint = the old SD 1.5 inpainting model"
+        type: choice
+        default: coco-sdxl
+        options:
+          - coco-sdxl
+          - sd15-inpaint
+      prompt:
+        description: "What to draw inside the mask (anime tags work, e.g. 'closed eye, eyelashes'). Blank = just continue the surroundings"
+        default: ""
+      negative_prompt:
+        description: "What to avoid"
+        default: "worst quality, low quality, lowres, bad anatomy, bad hands, jpeg artifacts, signature, watermark, text, blurry, deformed"
+      guidance:
+        description: "How strongly to follow the prompt (auto = 5.5 for coco-sdxl, 7.5 for sd15)"
+        default: "auto"
+      prediction:
+        description: "coco-sdxl only: how the model predicts noise. auto reads it from the model file; change only if pictures look burnt or grey"
+        type: choice
+        default: auto
+        options:
+          - auto
+          - eps
+          - vpred
       ref_mode:
-        description: "Reference mode (auto = best crops of the references, all = every whole reference)"
+        description: "References (only if References/ has zips): auto = best crops, all = every whole reference"
         type: choice
         default: auto
         options:
@@ -46,7 +71,7 @@ on:
           - "1600"
           - "1280"
       resolution:
-        description: "SD working resolution (higher = sharper and slower)"
+        description: "Working resolution (higher = sharper and much slower)"
         type: choice
         default: "768"
         options:
@@ -66,7 +91,7 @@ on:
           - "2048"
       steps:
         description: "Sampling steps"
-        default: "25"
+        default: "28"
       out_format:
         description: "Result file format (png is lossless, best when you edit the result again)"
         type: choice
@@ -93,8 +118,9 @@ permissions:
   contents: read
 
 env:
-  HF_MODELS_KEY: hf-sd15inpaint-ipadapter-v1
   PYTHONUNBUFFERED: "1"
+  COCO_KEY: coco-noobai-v60-safetensors-v1
+  COCO_SHA256: 6C911E355E7DCD0E6CAD16404A54AE1937CB06342136186774BA710F0C5D87AE
 
 jobs:
   setup:
@@ -102,49 +128,119 @@ jobs:
     outputs:
       list: ${{ steps.plan.outputs.list }}
       seed: ${{ steps.plan.outputs.seed }}
+      has_refs: ${{ steps.plan.outputs.has_refs }}
+      hf_key: ${{ steps.plan.outputs.hf_key }}
     steps:
+      - uses: actions/checkout@v4
+
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
 
-      - name: Plan versions and seed
+      - name: Plan versions, seed and references
         id: plan
         env:
           VERSIONS: ${{ inputs.versions }}
           SEED_IN: ${{ inputs.seed }}
+          ENGINE: ${{ inputs.engine }}
         run: |
+          shopt -s nullglob
           N=$(python3 -c "import os;print(max(1,min(100,int(os.environ['VERSIONS']))))")
           echo "list=$(python3 -c "import json;print(json.dumps(list(range(1,$N+1))))")" >> "$GITHUB_OUTPUT"
           SEED="$SEED_IN"
           if [ -z "$SEED" ]; then SEED=$((RANDOM*32768+RANDOM)); fi
           echo "seed=$SEED" >> "$GITHUB_OUTPUT"
-          echo "Base seed: $SEED, versions: $N"
+          refs=(References/*.zip References/*.7z)
+          if [ ${#refs[@]} -gt 0 ]; then HAS=true; else HAS=false; fi
+          echo "has_refs=$HAS" >> "$GITHUB_OUTPUT"
+          echo "hf_key=hf-$ENGINE-$HAS-v2" >> "$GITHUB_OUTPUT"
+          echo "Base seed: $SEED, versions: $N, engine: $ENGINE, reference zips: ${#refs[@]}"
+          [ "$HAS" = true ] || echo "No zip in References/ - references are skipped"
 
-      - name: Cache models
+      - name: Free disk space
+        if: inputs.engine == 'coco-sdxl'
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /opt/hostedtoolcache/CodeQL /usr/local/.ghcup 2>/dev/null || true
+          df -h /
+
+      - name: Cache small models
         id: cache
         uses: actions/cache@v4
         with:
           path: ~/.cache/huggingface
-          key: ${{ env.HF_MODELS_KEY }}
+          key: ${{ steps.plan.outputs.hf_key }}
 
-      - name: Download models (only on cache miss)
+      - name: Download small models (only on cache miss)
         if: steps.cache.outputs.cache-hit != 'true'
+        env:
+          ENGINE: ${{ inputs.engine }}
+          HAS_REFS: ${{ steps.plan.outputs.has_refs }}
         run: |
           pip install -q huggingface_hub
           python3 - <<'PY'
+          import os
           from huggingface_hub import snapshot_download
-          snapshot_download("stable-diffusion-v1-5/stable-diffusion-inpainting", allow_patterns=[
-              "model_index.json", "scheduler/*", "tokenizer/*", "feature_extractor/*",
-              "text_encoder/config.json", "text_encoder/model.fp16.safetensors",
-              "unet/config.json", "unet/diffusion_pytorch_model.fp16.safetensors",
-              "vae/config.json", "vae/diffusion_pytorch_model.fp16.safetensors"])
-          snapshot_download("h94/IP-Adapter", allow_patterns=[
-              "models/ip-adapter_sd15.bin",
-              "models/image_encoder/config.json", "models/image_encoder/model.safetensors"])
+          sdxl = os.environ["ENGINE"] == "coco-sdxl"
+          refs = os.environ["HAS_REFS"] == "true"
+          sd = ["feature_extractor/*"]
+          ip = []
+          if refs:
+              ip = ["models/image_encoder/config.json", "models/image_encoder/model.safetensors"]
+              ip.append("sdxl_models/ip-adapter_sdxl_vit-h.safetensors" if sdxl else "models/ip-adapter_sd15.bin")
+          if not sdxl:
+              sd += ["model_index.json", "scheduler/*", "tokenizer/*",
+                     "text_encoder/config.json", "text_encoder/model.fp16.safetensors",
+                     "unet/config.json", "unet/diffusion_pytorch_model.fp16.safetensors",
+                     "vae/config.json", "vae/diffusion_pytorch_model.fp16.safetensors"]
+          snapshot_download("stable-diffusion-v1-5/stable-diffusion-inpainting", allow_patterns=sd)
+          if ip:
+              snapshot_download("h94/IP-Adapter", allow_patterns=ip)
+          if sdxl:  # only the small config files, the weights come from the single coco file
+              snapshot_download("stabilityai/stable-diffusion-xl-base-1.0", allow_patterns=[
+                  "model_index.json", "scheduler/*", "tokenizer/*", "tokenizer_2/*",
+                  "text_encoder/config.json", "text_encoder_2/config.json", "unet/config.json", "vae/config.json"])
           PY
+
+      # ---- the coco model (6.85 GB): downloaded once by torrent, then kept in the cache ----
+      - name: Cache the coco model
+        if: inputs.engine == 'coco-sdxl'
+        id: coco
+        uses: actions/cache@v4
+        with:
+          path: ~/models/coco.safetensors
+          key: ${{ env.COCO_KEY }}
+
+      - name: Download the coco model by torrent
+        if: inputs.engine == 'coco-sdxl' && steps.coco.outputs.cache-hit != 'true'
+        env:
+          CIVITAI_TOKEN: ${{ secrets.CIVITAI_TOKEN }}
+        run: |
+          mkdir -p ~/models dl
+          sudo apt-get install -y -q aria2 > /dev/null
+          MAGNET="magnet:?xt=urn:btih:CCB877FDB2827E1ED8AED5793233C4CDA7CD28A6&dn=cocoStyleNoobaiXL_v60.safetensors"
+          for t in udp://tracker.opentrackr.org:1337/announce udp://open.demonii.com:1337/announce udp://open.stealth.si:80/announce udp://tracker.torrent.eu.org:451/announce udp://tracker.qu.ax:6969/announce udp://tracker.bittor.pw:1337/announce udp://exodus.desync.com:6969/announce udp://tracker.torrent.eu.org:451/announce; do
+            MAGNET="$MAGNET&tr=$t"
+          done
+          # gives up when nothing arrives for 10 minutes, or after 70 minutes in total
+          timeout 70m aria2c --seed-time=0 --bt-stop-timeout=600 --enable-dht=true --bt-max-peers=100 \
+            --file-allocation=none --summary-interval=60 --max-connection-per-server=1 --dir=dl "$MAGNET" || echo "torrent download did not finish"
+          F=$(find dl -type f -name '*.safetensors' -size +6G | head -1)
+          if [ -z "$F" ] && [ -n "$CIVITAI_TOKEN" ]; then
+            echo "Torrent failed - trying CivitAI (version 2701457)"
+            curl -fL --retry 3 -H "Authorization: Bearer $CIVITAI_TOKEN" -o dl/coco.safetensors "https://civitai.com/api/download/models/2701457" || true
+            F=$(find dl -type f -name '*.safetensors' -size +6G | head -1)
+          fi
+          [ -n "$F" ] || { echo "Could not download the coco model (no seeders? add a CIVITAI_TOKEN secret as fallback, or switch engine to sd15-inpaint)"; exit 1; }
+          SUM=$(sha256sum "$F" | cut -d' ' -f1 | tr a-f A-F)
+          echo "sha256 $SUM"
+          [ "$SUM" = "$COCO_SHA256" ] || { echo "Checksum does not match the expected file - refusing to use it"; exit 1; }
+          mv "$F" ~/models/coco.safetensors
+          rm -rf dl
+          ls -la ~/models
 
   embed:
     needs: setup
+    if: needs.setup.outputs.has_refs == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 120
     env:
@@ -196,7 +292,7 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: ~/.cache/huggingface
-          key: ${{ env.HF_MODELS_KEY }}
+          key: ${{ needs.setup.outputs.hf_key }}
 
       - name: Install
         run: |
@@ -333,6 +429,7 @@ jobs:
 
   run:
     needs: [setup, embed]
+    if: ${{ !failure() && !cancelled() }}
     runs-on: ubuntu-latest
     timeout-minutes: 350
     strategy:
@@ -349,11 +446,27 @@ jobs:
         with:
           python-version: "3.11"
 
-      - name: Restore models
+      - name: Free disk space and add swap (the coco model needs about 14 GB of memory)
+        if: inputs.engine == 'coco-sdxl'
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /opt/hostedtoolcache/CodeQL /usr/local/.ghcup 2>/dev/null || true
+          sudo swapoff -a || true
+          sudo fallocate -l 12G /mnt/swapfile && sudo chmod 600 /mnt/swapfile && sudo mkswap /mnt/swapfile > /dev/null && sudo swapon /mnt/swapfile
+          free -h; df -h /
+
+      - name: Restore small models
         uses: actions/cache/restore@v4
         with:
           path: ~/.cache/huggingface
-          key: ${{ env.HF_MODELS_KEY }}
+          key: ${{ needs.setup.outputs.hf_key }}
+
+      - name: Restore the coco model
+        if: inputs.engine == 'coco-sdxl'
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/models/coco.safetensors
+          key: ${{ env.COCO_KEY }}
+          fail-on-cache-miss: true
 
       - name: Install
         run: |
@@ -372,11 +485,13 @@ jobs:
           [ "$n" -gt 0 ] || { echo "No zip found in ToBeEdit/"; exit 1; }
 
       - uses: actions/download-artifact@v4
+        if: needs.setup.outputs.has_refs == 'true'
         with:
           name: refs-emb
           path: refemb
 
       - name: Open reference embeddings
+        if: needs.setup.outputs.has_refs == 'true'
         run: 7z x -p"$ZIP_PASSWORD" -y -owork/refemb refemb/refs-emb.zip > /dev/null
 
       - name: Inpaint
@@ -396,12 +511,17 @@ jobs:
           RES: ${{ inputs.resolution }}
           ONLY: ${{ inputs.only }}
           DEBUG: ${{ inputs.debug_files }}
+          ENGINE: ${{ inputs.engine }}
+          USE_REFS: ${{ needs.setup.outputs.has_refs }}
+          PROMPT_IN: ${{ inputs.prompt }}
+          NEG_IN: ${{ inputs.negative_prompt }}
+          GUIDE_IN: ${{ inputs.guidance }}
+          PRED_IN: ${{ inputs.prediction }}
         run: |
           cat > run.py <<'PY'
           import os, sys, time, json
           import numpy as np, cv2, torch
           from PIL import Image, ImageOps
-          from diffusers import StableDiffusionInpaintPipeline, DPMSolverMultistepScheduler
 
           E = os.environ
           VER = int(E["VER"]); SEED = int(E["SEED"]) + VER
@@ -413,8 +533,15 @@ jobs:
           DEBUG = E.get("DEBUG", "false") == "true"
           torch.set_num_threads(os.cpu_count() or 4)
           EXT = (".jpg", ".jpeg", ".png", ".webp", ".bmp")
-          PROMPT = "seamless, natural, highly detailed, sharp focus"
-          NEG = "blurry, lowres, artifacts, seams, text, watermark, deformed"
+          ENGINE, USE_REFS = E["ENGINE"], E["USE_REFS"] == "true"
+          SDXL = ENGINE == "coco-sdxl"
+          if SDXL:
+              PROMPT = ("masterpiece, best quality, newest, absurdres, highres, " + E.get("PROMPT_IN", "").strip()).rstrip(", ")
+          else:
+              PROMPT = E.get("PROMPT_IN", "").strip() or "seamless, natural, highly detailed, sharp focus"
+          NEG = E.get("NEG_IN", "").strip()
+          GUIDE = (5.5 if SDXL else 7.5) if E.get("GUIDE_IN", "auto") == "auto" else float(E["GUIDE_IN"])
+          print(f"engine {ENGINE}, references {'on' if USE_REFS else 'off'}, prompt: {PROMPT!r}", flush=True)
 
           def imgs(root):
               r = []
@@ -440,22 +567,54 @@ jobs:
               raise SystemExit("No Name + Name_masked pairs found")
           print(f"v{VER}: {len(pairs)} image(s), seed {SEED}", flush=True)
 
-          pipe = StableDiffusionInpaintPipeline.from_pretrained(
-              "stable-diffusion-v1-5/stable-diffusion-inpainting",
-              torch_dtype=torch.float32, variant="fp16", safety_checker=None, requires_safety_checker=False)
-          pipe.scheduler = DPMSolverMultistepScheduler.from_config(pipe.scheduler.config, use_karras_sigmas=True)
-          pipe.load_ip_adapter("h94/IP-Adapter", subfolder="models", weight_name="ip-adapter_sd15.bin")
-          pipe.set_ip_adapter_scale(SCALE)
-          pipe.set_progress_bar_config(disable=True)
+          def load_pipe():
+              if SDXL:
+                  from diffusers import StableDiffusionXLInpaintPipeline, EulerAncestralDiscreteScheduler
+                  from safetensors import safe_open
+                  path = os.path.expanduser("~/models/coco.safetensors")
+                  with safe_open(path, "pt") as f:
+                      has_v = "v_pred" in set(f.keys())
+                  pred = E.get("PRED_IN", "auto")
+                  vpred = pred == "vpred" or (pred == "auto" and has_v)
+                  print(f"prediction type: {'v-prediction' if vpred else 'epsilon'} (setting {pred}, v_pred key in file: {has_v})", flush=True)
+                  p = StableDiffusionXLInpaintPipeline.from_single_file(
+                      path, torch_dtype=torch.float32, config="stabilityai/stable-diffusion-xl-base-1.0")
+                  if vpred:
+                      p.scheduler = EulerAncestralDiscreteScheduler.from_config(
+                          p.scheduler.config, prediction_type="v_prediction", rescale_betas_zero_snr=True, timestep_spacing="trailing")
+                  else:
+                      p.scheduler = EulerAncestralDiscreteScheduler.from_config(p.scheduler.config)
+                  if USE_REFS:
+                      p.load_ip_adapter("h94/IP-Adapter", subfolder="sdxl_models",
+                                        weight_name="ip-adapter_sdxl_vit-h.safetensors", image_encoder_folder=None)
+                      p.set_ip_adapter_scale(SCALE)
+              else:
+                  from diffusers import StableDiffusionInpaintPipeline, DPMSolverMultistepScheduler
+                  p = StableDiffusionInpaintPipeline.from_pretrained(
+                      "stable-diffusion-v1-5/stable-diffusion-inpainting",
+                      torch_dtype=torch.float32, variant="fp16", safety_checker=None, requires_safety_checker=False)
+                  p.scheduler = DPMSolverMultistepScheduler.from_config(p.scheduler.config, use_karras_sigmas=True)
+                  if USE_REFS:
+                      p.load_ip_adapter("h94/IP-Adapter", subfolder="models", weight_name="ip-adapter_sd15.bin")
+                      p.set_ip_adapter_scale(SCALE)
+              p.set_progress_bar_config(disable=True)
+              return p
 
-          @torch.no_grad()
-          def emb(im):
-              return pipe.encode_image(im, "cpu", 1)[0].float()
+          if USE_REFS:
+              # the image encoder is only used to pick reference crops; it is freed before the big model loads
+              from transformers import CLIPVisionModelWithProjection, CLIPImageProcessor
+              proc = CLIPImageProcessor.from_pretrained("stable-diffusion-v1-5/stable-diffusion-inpainting", subfolder="feature_extractor")
+              enc = CLIPVisionModelWithProjection.from_pretrained("h94/IP-Adapter", subfolder="models/image_encoder", torch_dtype=torch.float32).eval()
 
-          D = np.load("work/refemb/refs.npz")
-          ref_emb, meta, full_idx = torch.from_numpy(D["emb"]), json.loads(str(D["meta"])), set(D["full_idx"].tolist())
-          print(f"{len(ref_emb)} reference crops loaded", flush=True)
-          R = torch.nn.functional.normalize(ref_emb, dim=-1)
+              @torch.no_grad()
+              def emb(im):
+                  px = proc(images=im, return_tensors="pt").pixel_values
+                  return enc(px).image_embeds.float()
+
+              D = np.load("work/refemb/refs.npz")
+              ref_emb, meta, full_idx = torch.from_numpy(D["emb"]), json.loads(str(D["meta"])), set(D["full_idx"].tolist())
+              print(f"{len(ref_emb)} reference crops loaded", flush=True)
+              R = torch.nn.functional.normalize(ref_emb, dim=-1)
 
           def pick(sims, n):
               order = sims.argsort(descending=True).tolist()
@@ -523,6 +682,7 @@ jobs:
                   im.save(path + ".jpg", quality=95)
 
           os.makedirs("results", exist_ok=True)
+          jobs = []
           for stem, op, mp in pairs:
               raw = Image.open(op)
               try:
@@ -581,24 +741,37 @@ jobs:
 
               info = []
               for k, (l, t, side, mk, keep) in enumerate(wins):
-                  oc0 = o.crop((l, t, l + side, t + side))
-                  # auto match: neutral fill of the hole, compare the surroundings to every reference crop
-                  ctx = cv2.inpaint(np.asarray(oc0.resize((256, 256), Image.LANCZOS)), shrink_mask(mk, 256), 5, cv2.INPAINT_TELEA)
-                  q = torch.nn.functional.normalize(emb(Image.fromarray(ctx)), dim=-1)
-                  sims = (R @ q.T).squeeze(1)
-                  idx = sorted(full_idx) if MODE == "all" else pick(sims, TOPN)
-                  if DEBUG and VER == 1 and k < 3:
-                      print(f"{stem} window {k + 1}/{len(wins)} at x {l}, y {t}: reference parts used:", flush=True)
-                      for i in idx[:20]:
-                          nm, b, w_, h_ = meta[i]
-                          print("   ", nm, "box", b, "of", (w_, h_), "score", round(float(sims[i]), 3), flush=True)
-                  pos = ref_emb[idx].mean(0, keepdim=True)
-                  ip = torch.stack([torch.zeros_like(pos), pos])  # (2,1,D): negative + positive
+                  ip = None
+                  if USE_REFS:
+                      oc0 = o.crop((l, t, l + side, t + side))
+                      # auto match: neutral fill of the hole, compare the surroundings to every reference crop
+                      ctx = cv2.inpaint(np.asarray(oc0.resize((256, 256), Image.LANCZOS)), shrink_mask(mk, 256), 5, cv2.INPAINT_TELEA)
+                      q = torch.nn.functional.normalize(emb(Image.fromarray(ctx)), dim=-1)
+                      sims = (R @ q.T).squeeze(1)
+                      idx = sorted(full_idx) if MODE == "all" else pick(sims, TOPN)
+                      if DEBUG and VER == 1 and k < 3:
+                          print(f"{stem} window {k + 1}/{len(wins)} at x {l}, y {t}: reference parts used:", flush=True)
+                          for i in idx[:20]:
+                              nm, b, w_, h_ = meta[i]
+                              print("   ", nm, "box", b, "of", (w_, h_), "score", round(float(sims[i]), 3), flush=True)
+                      pos = ref_emb[idx].mean(0, keepdim=True)
+                      ip = torch.stack([torch.zeros_like(pos), pos])  # (2,1,D): negative + positive
                   sig = max(2.0, side / 120)
                   kk = int(sig * 3) * 2 + 1
                   al = cv2.GaussianBlur(cv2.dilate(keep, np.ones((kk, kk), np.uint8)).astype(np.float32) / 255, (0, 0), sig)[..., None]
                   info.append((k, l, t, side, mk, ip, al))
+              jobs.append((stem, oa, mask, info, od))
 
+          # ---- all photos are prepared: free the encoder, then load the big model and generate ----
+          if USE_REFS:
+              del enc, proc
+              import gc
+              gc.collect()
+          if not jobs:
+              raise SystemExit("Nothing to edit")
+          pipe = load_pipe()
+          print("model loaded", flush=True)
+          for stem, oa, mask, info, od in jobs:
               for d in DEN:
                   full = oa.copy()
                   t0 = time.time()
@@ -607,9 +780,11 @@ jobs:
                       ic = cur.resize((RES, RES), Image.LANCZOS)
                       mc = Image.fromarray(shrink_mask(mk, RES)).convert("L")
                       gen = torch.Generator("cpu").manual_seed(SEED + k)
-                      out = pipe(prompt=PROMPT, negative_prompt=NEG, image=ic, mask_image=mc,
-                                 ip_adapter_image_embeds=[ip], strength=d, num_inference_steps=STEPS,
-                                 guidance_scale=7.5, height=RES, width=RES, generator=gen).images[0]
+                      kw = dict(prompt=PROMPT, negative_prompt=NEG, image=ic, mask_image=mc, strength=d,
+                                num_inference_steps=STEPS, guidance_scale=GUIDE, height=RES, width=RES, generator=gen)
+                      if ip is not None:
+                          kw["ip_adapter_image_embeds"] = [ip]
+                      out = pipe(**kw).images[0]
                       if DEBUG and VER == 1 and k < 8:
                           ic.save(f"{od}/_debug_w{k + 1:02d}_input.jpg", quality=90)
                           mc.save(f"{od}/_debug_w{k + 1:02d}_mask.png")
