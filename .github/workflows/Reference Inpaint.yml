@@ -282,7 +282,7 @@ jobs:
             d="work/refs/$sha"; mkdir -p "$d"
             7z x -p"$ZIP_PASSWORD" -y -o"$d" "$z" > /dev/null || { echo "Could not open $z (wrong password?)"; exit 1; }
             python3 embed.py "$d" "work/emb_$sha.npz"
-            7z a -tzip -mem=AES256 -p"$ZIP_PASSWORD" "refcache/emb_$sha.zip" "work/emb_$sha.npz" > /dev/null
+            (cd work && 7z a -tzip -mem=AES256 -p"$ZIP_PASSWORD" "../refcache/emb_$sha.zip" "emb_$sha.npz" > /dev/null)
             rm -rf "$d" "work/emb_$sha.npz"
           done < work/new.txt
 
@@ -297,13 +297,16 @@ jobs:
       - name: Combine all reference embeddings
         run: |
           cat > combine.py <<'PY'
-          import json, os, subprocess
+          import glob, json, os, subprocess
           import numpy as np
           embs, meta, full_idx, off = [], [], [], 0
           for sha in open("work/all.txt").read().split():
               subprocess.run(["7z", "x", "-y", "-p" + os.environ["ZIP_PASSWORD"], "-owork/cmb", f"refcache/emb_{sha}.zip"],
                              check=True, stdout=subprocess.DEVNULL)
-              d = np.load(f"work/cmb/emb_{sha}.npz")
+              # the file may sit in a sub folder inside the zip (older cache entries), so search for it
+              found = glob.glob(f"work/cmb/**/emb_{sha}.npz", recursive=True)
+              assert found, f"emb_{sha}.npz not found inside refcache/emb_{sha}.zip"
+              d = np.load(found[0])
               e = d["emb"]
               if len(e) == 0:
                   continue
