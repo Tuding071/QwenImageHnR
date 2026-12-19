@@ -81,6 +81,10 @@ on:
       only:
         description: "Only this image name, e.g. Pic1 (blank = all)"
         default: ""
+      debug_files:
+        description: "Also put debug pictures (mask overlay, what SD saw) in the result"
+        type: boolean
+        default: false
       parallel:
         description: "Max parallel runners"
         default: "10"
@@ -148,11 +152,47 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # one encrypted embedding file per reference zip (named by the zip's content hash).
+      # Zips that were embedded before are never processed again.
+      - name: Restore reference embedding cache
+        id: rc
+        uses: actions/cache/restore@v4
+        with:
+          path: refcache
+          key: refemb-v1-${{ hashFiles('References/**') }}
+          restore-keys: |
+            refemb-v1-
+
+      - name: Check which reference zips are new
+        id: find
+        run: |
+          shopt -s nullglob
+          mkdir -p refcache work
+          : > work/all.txt; : > work/new.txt
+          for z in References/*.zip References/*.7z; do
+            sha=$(sha1sum "$z" | cut -c1-16)
+            echo "$sha" >> work/all.txt
+            [ -f "refcache/emb_$sha.zip" ] || echo "$z|$sha" >> work/new.txt
+          done
+          [ -s work/all.txt ] || { echo "No zip found in References/"; exit 1; }
+          for f in refcache/emb_*.zip; do   # forget zips that were removed
+            s=${f#refcache/emb_}; s=${s%.zip}
+            grep -qx "$s" work/all.txt || { rm -f "$f"; echo "removed stale $f"; }
+          done
+          if [ -s work/new.txt ]; then
+            echo "need=true" >> "$GITHUB_OUTPUT"
+            echo "New reference zips to embed:"; cut -d'|' -f1 work/new.txt
+          else
+            echo "need=false" >> "$GITHUB_OUTPUT"
+            echo "All reference zips are already embedded - skipping the embedding"
+          fi
+
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
 
       - name: Restore models
+        if: steps.find.outputs.need == 'true'
         uses: actions/cache/restore@v4
         with:
           path: ~/.cache/huggingface
@@ -160,27 +200,25 @@ jobs:
 
       - name: Install
         run: |
-          pip install -q torch --index-url https://download.pytorch.org/whl/cpu
-          pip install -q transformers safetensors huggingface_hub pillow numpy
+          pip install -q numpy
           command -v 7z >/dev/null || sudo apt-get install -y -q p7zip-full
 
-      - name: Open reference zips
+      - name: Install embedding tools (only when there are new zips)
+        if: steps.find.outputs.need == 'true'
         run: |
-          shopt -s nullglob
-          mkdir -p work/refs
-          n=0
-          for z in References/*.zip References/*.7z; do
-            n=$((n+1)); 7z x -p"$ZIP_PASSWORD" -y -o"work/refs/z$n" "$z" > /dev/null
-          done
-          [ "$n" -gt 0 ] || { echo "No zip found in References/"; exit 1; }
+          pip install -q torch --index-url https://download.pytorch.org/whl/cpu
+          pip install -q transformers safetensors huggingface_hub pillow
 
-      - name: Embed reference crops (once for all versions)
+      - name: Embed the new reference zips
+        if: steps.find.outputs.need == 'true'
         run: |
           cat > embed.py <<'PY'
-          import os, torch
+          import os, sys, json, torch
+          import numpy as np
           from PIL import Image, ImageOps
           from transformers import CLIPVisionModelWithProjection, CLIPImageProcessor
 
+          src, dst = sys.argv[1], sys.argv[2]
           torch.set_num_threads(os.cpu_count() or 4)
           EXT = (".jpg", ".jpeg", ".png", ".webp", ".bmp")
           proc = CLIPImageProcessor.from_pretrained("stable-diffusion-v1-5/stable-diffusion-inpainting", subfolder="feature_extractor")
@@ -205,12 +243,12 @@ jobs:
               return xs
 
           refs = []
-          for dp, _, fs in os.walk("work/refs"):
+          for dp, _, fs in os.walk(src):
               if "__MACOSX" in dp:
                   continue
               refs += [os.path.join(dp, f) for f in fs if f.lower().endswith(EXT) and not f.startswith(".")]
           refs.sort()
-          print(len(refs), "reference images", flush=True)
+          print(len(refs), "reference images in", src, flush=True)
 
           embs, meta, full_idx = [], [], []
           for k, p in enumerate(refs, 1):
@@ -227,7 +265,7 @@ jobs:
                   out = []
                   for i in range(0, len(crops), 8):
                       out.append(emb(crops[i:i + 8]))
-                  out = torch.cat(out)
+                  out = torch.cat(out).numpy()
                   for b, v in zip(boxes, out[:-1]):
                       meta.append([os.path.basename(p), list(b), w, h]); embs.append(v)
                   full_idx.append(len(embs))
@@ -235,13 +273,53 @@ jobs:
                   print(f"[{k}/{len(refs)}] {os.path.basename(p)}: {len(boxes)} crops", flush=True)
               except Exception as ex:
                   print("skip reference", p, ex, flush=True)
-          torch.save({"emb": torch.stack(embs), "meta": meta, "full_idx": full_idx}, "refs.pt")
-          print("saved", len(embs), "embeddings", flush=True)
+          E = np.stack(embs).astype(np.float32) if embs else np.zeros((0, 1024), np.float32)
+          np.savez(dst, emb=E, meta=np.array(json.dumps(meta)), full_idx=np.array(full_idx, dtype=np.int64))
+          print("saved", len(E), "embeddings", flush=True)
           PY
-          python3 embed.py
+          while IFS='|' read -r z sha; do
+            echo "== $z"
+            d="work/refs/$sha"; mkdir -p "$d"
+            7z x -p"$ZIP_PASSWORD" -y -o"$d" "$z" > /dev/null || { echo "Could not open $z (wrong password?)"; exit 1; }
+            python3 embed.py "$d" "work/emb_$sha.npz"
+            7z a -tzip -mem=AES256 -p"$ZIP_PASSWORD" "refcache/emb_$sha.zip" "work/emb_$sha.npz" > /dev/null
+            rm -rf "$d" "work/emb_$sha.npz"
+          done < work/new.txt
+
+      - name: Save reference embedding cache
+        if: steps.rc.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: refcache
+          key: refemb-v1-${{ hashFiles('References/**') }}
+
+      - name: Combine all reference embeddings
+        run: |
+          cat > combine.py <<'PY'
+          import json, os, subprocess
+          import numpy as np
+          embs, meta, full_idx, off = [], [], [], 0
+          for sha in open("work/all.txt").read().split():
+              subprocess.run(["7z", "x", "-y", "-p" + os.environ["ZIP_PASSWORD"], "-owork/cmb", f"refcache/emb_{sha}.zip"],
+                             check=True, stdout=subprocess.DEVNULL)
+              d = np.load(f"work/cmb/emb_{sha}.npz")
+              e = d["emb"]
+              if len(e) == 0:
+                  continue
+              embs.append(e)
+              meta += json.loads(str(d["meta"]))
+              full_idx += [int(i) + off for i in d["full_idx"]]
+              off += len(e)
+          assert embs, "No reference images found in References/"
+          np.savez("refs.npz", emb=np.concatenate(embs).astype(np.float32), meta=np.array(json.dumps(meta)),
+                   full_idx=np.array(full_idx, dtype=np.int64))
+          print(off, "reference crops from", len(embs), "zip(s)")
+          PY
+          python3 combine.py
 
       - name: Encrypt embeddings
-        run: 7z a -tzip -mem=AES256 -p"$ZIP_PASSWORD" refs-emb.zip refs.pt > /dev/null
+        run: 7z a -tzip -mem=AES256 -p"$ZIP_PASSWORD" refs-emb.zip refs.npz > /dev/null
 
       - uses: actions/upload-artifact@v4
         with:
@@ -314,9 +392,10 @@ jobs:
           STEPS: ${{ inputs.steps }}
           RES: ${{ inputs.resolution }}
           ONLY: ${{ inputs.only }}
+          DEBUG: ${{ inputs.debug_files }}
         run: |
           cat > run.py <<'PY'
-          import os, sys, time
+          import os, sys, time, json
           import numpy as np, cv2, torch
           from PIL import Image, ImageOps
           from diffusers import StableDiffusionInpaintPipeline, DPMSolverMultistepScheduler
@@ -328,6 +407,7 @@ jobs:
           GROW, STEPS, RES = int(E["MASK_GROW"]), int(E["STEPS"]), int(E["RES"])
           FILL, SHRINK, WINDOW, OUTFMT = E["FILL"] == "true", E["SHRINK"], E["WINDOW"], E["OUTFMT"]
           ONLY = E.get("ONLY", "").strip()
+          DEBUG = E.get("DEBUG", "false") == "true"
           torch.set_num_threads(os.cpu_count() or 4)
           EXT = (".jpg", ".jpeg", ".png", ".webp", ".bmp")
           PROMPT = "seamless, natural, highly detailed, sharp focus"
@@ -369,8 +449,8 @@ jobs:
           def emb(im):
               return pipe.encode_image(im, "cpu", 1)[0].float()
 
-          D = torch.load("work/refemb/refs.pt")
-          ref_emb, meta, full_idx = D["emb"], D["meta"], set(D["full_idx"])
+          D = np.load("work/refemb/refs.npz")
+          ref_emb, meta, full_idx = torch.from_numpy(D["emb"]), json.loads(str(D["meta"])), set(D["full_idx"].tolist())
           print(f"{len(ref_emb)} reference crops loaded", flush=True)
           R = torch.nn.functional.normalize(ref_emb, dim=-1)
 
@@ -397,49 +477,10 @@ jobs:
                       break
               return chosen
 
-          # marker colors the scribble app can paint with
-          APP_COLORS = [(255, 0, 0), (0, 224, 0), (0, 128, 255), (255, 255, 0), (255, 0, 255), (255, 255, 255), (0, 0, 0)]
-
-          def get_mask(orig, marked):
-              """Finds a semi-transparent scribble: a marked pixel is  o + alpha * (color - o)."""
-              h, w = orig.shape[:2]
-              diff = np.abs(orig.astype(np.int16) - marked.astype(np.int16)).max(axis=2)
-              seed = cv2.morphologyEx((diff > 24).astype(np.uint8), cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
-              ys, xs = np.nonzero(seed)
-              if len(xs) == 0:
-                  raise RuntimeError("No scribble found in the masked image")
-              x0, x1 = max(0, xs.min() - 16), min(w, xs.max() + 17)
-              y0, y1 = max(0, ys.min() - 16), min(h, ys.max() + 17)
-              o = orig[y0:y1, x0:x1].astype(np.float32)
-              b = marked[y0:y1, x0:x1].astype(np.float32)
-              seed = seed[y0:y1, x0:x1] > 0
-              best = None
-              for c in APP_COLORS:
-                  d = np.array(c, np.float32) - o
-                  den = (d * d).sum(axis=2)
-                  alpha = np.where(den > 300, ((b - o) * d).sum(axis=2) / np.maximum(den, 1), 0).clip(0, 1)
-                  resid = ((b - o - alpha[..., None] * d) ** 2).sum(axis=2)
-                  score = float(resid[seed].mean())
-                  if best is None or score < best[0]:
-                      best = (score, c, alpha)
-              _, color, alpha = best
-              strength = float(np.percentile(alpha[seed], 90))  # the stroke's real opacity
-              sub = ((alpha >= max(0.5 * strength, 0.12)) & (diff[y0:y1, x0:x1] > 12)).astype(np.uint8) * 255
-              sub = cv2.morphologyEx(sub, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
-              sub = cv2.morphologyEx(sub, cv2.MORPH_CLOSE, np.ones((5, 5), np.uint8))
-              n, lab, st, _ = cv2.connectedComponentsWithStats(sub, connectivity=8)
-              for i in range(1, n):
-                  if st[i, cv2.CC_STAT_AREA] < 30:
-                      sub[lab == i] = 0
-              m = np.zeros((h, w), np.uint8)
-              m[y0:y1, x0:x1] = sub
-              share = (m > 0).mean()
-              if share == 0:
-                  raise RuntimeError("No scribble found in the masked image")
-              if share > 0.6:
-                  raise RuntimeError("Over 60% looks scribbled - are the two images the same photo?")
-              print(f"Marker color {color}, opacity about {strength:.0%}, mask covers {share:.1%} of the image", flush=True)
-              return m
+          # EXIF orientation -> the transpose that turns raw file pixels into the upright photo
+          TRANSPOSE = {2: Image.Transpose.FLIP_LEFT_RIGHT, 3: Image.Transpose.ROTATE_180, 4: Image.Transpose.FLIP_TOP_BOTTOM,
+                       5: Image.Transpose.TRANSPOSE, 6: Image.Transpose.ROTATE_270, 7: Image.Transpose.TRANSVERSE,
+                       8: Image.Transpose.ROTATE_90}
 
           def shrink_mask(mk, n):  # any coverage counts, so thin strokes never vanish
               return (cv2.resize(mk, (n, n), interpolation=cv2.INTER_AREA) > 8).astype(np.uint8) * 255
@@ -480,18 +521,26 @@ jobs:
 
           os.makedirs("results", exist_ok=True)
           for stem, op, mp in pairs:
+              raw = Image.open(op)
+              try:
+                  orient = int(raw.getexif().get(0x0112, 1))
+              except Exception:
+                  orient = 1
+              raw_size = raw.size
               o = load(op)
-              m = load(mp)
               W, H = o.size
-              if m.size != o.size:
-                  if abs(m.size[0] / m.size[1] - W / H) > 0.02:
-                      print(f"SKIP {stem}: the two images have different shapes", flush=True); continue
-                  print(f"{stem}: masked image size {m.size} != original {o.size}, resizing", flush=True)
-                  m = Image.fromarray(cv2.resize(np.asarray(m), (W, H), interpolation=cv2.INTER_AREA))
-              try:  # the scribble is detected at full size, before any shrinking
-                  mask = get_mask(np.asarray(o), np.asarray(m))
-              except RuntimeError as ex:
-                  print(f"SKIP {stem}: {ex}", flush=True); continue
+              mi = Image.open(mp).convert("L")  # the mask app: white = marked, same pixels as the original file
+              if orient in TRANSPOSE and mi.size == raw_size:
+                  mi = mi.transpose(TRANSPOSE[orient])  # follow the photo's EXIF rotation
+              if mi.size != o.size:
+                  if abs(mi.size[0] / mi.size[1] - W / H) > 0.02:
+                      print(f"SKIP {stem}: the mask and the photo have different shapes", flush=True); continue
+                  print(f"{stem}: mask size {mi.size} != photo {o.size}, resizing", flush=True)
+                  mi = mi.resize((W, H), Image.NEAREST)
+              mask = (np.asarray(mi) >= 128).astype(np.uint8) * 255
+              if mask.max() == 0:
+                  print(f"SKIP {stem}: no white area found in {os.path.basename(mp)}", flush=True); continue
+              print(f"{stem}: white mask covers {100.0 * (mask > 0).mean():.2f}% of the photo", flush=True)
               oa = np.asarray(o)
               if SHRINK != "off" and max(W, H) > int(SHRINK):
                   k = int(SHRINK) / max(W, H)
@@ -521,7 +570,7 @@ jobs:
               print(f"{stem}: {len(wins)} window(s) of {S}px, mask handled: {100.0 * covered / int((mask > 0).sum()):.1f}%", flush=True)
 
               od = f"results/{stem}"; os.makedirs(od, exist_ok=True)
-              if VER == 1:  # debug: what was detected
+              if DEBUG and VER == 1:  # debug: what was detected
                   ov = oa.astype(np.float32)
                   ov[mask > 0] = ov[mask > 0] * 0.4 + np.array([255, 0, 0]) * 0.6
                   dbg = Image.fromarray(ov.astype(np.uint8)); dbg.thumbnail((1600, 1600))
@@ -535,7 +584,7 @@ jobs:
                   q = torch.nn.functional.normalize(emb(Image.fromarray(ctx)), dim=-1)
                   sims = (R @ q.T).squeeze(1)
                   idx = sorted(full_idx) if MODE == "all" else pick(sims, TOPN)
-                  if VER == 1 and k < 3:
+                  if DEBUG and VER == 1 and k < 3:
                       print(f"{stem} window {k + 1}/{len(wins)} at x {l}, y {t}: reference parts used:", flush=True)
                       for i in idx[:20]:
                           nm, b, w_, h_ = meta[i]
@@ -558,7 +607,7 @@ jobs:
                       out = pipe(prompt=PROMPT, negative_prompt=NEG, image=ic, mask_image=mc,
                                  ip_adapter_image_embeds=[ip], strength=d, num_inference_steps=STEPS,
                                  guidance_scale=7.5, height=RES, width=RES, generator=gen).images[0]
-                      if VER == 1 and k < 8:
+                      if DEBUG and VER == 1 and k < 8:
                           ic.save(f"{od}/_debug_w{k + 1:02d}_input.jpg", quality=90)
                           mc.save(f"{od}/_debug_w{k + 1:02d}_mask.png")
                           out.save(f"{od}/_debug_w{k + 1:02d}_raw_d{d:.2f}.jpg", quality=90)
@@ -599,38 +648,12 @@ jobs:
           merge-multiple: true
           path: parts
 
-      - name: Combine and make contact sheets
+      - name: Combine the final images
         run: |
-          pip install -q pillow
           command -v 7z >/dev/null || sudo apt-get install -y -q p7zip-full
           mkdir final
           for z in parts/*.zip; do 7z x -p"$ZIP_PASSWORD" -y -ofinal "$z" > /dev/null; done
-          python3 - <<'PY'
-          import os, re, glob
-          from PIL import Image, ImageDraw
-          for sd in sorted(glob.glob("final/results/*/")):
-              items = {}
-              for f in glob.glob(sd + "v*_d*.*"):
-                  m = re.match(r"v(\d+)_d([\d.]+)\.\w+$", os.path.basename(f))
-                  if m:
-                      items[(int(m[1]), m[2])] = f
-              if not items:
-                  continue
-              vs = sorted({k[0] for k in items}); ds = sorted({k[1] for k in items}, key=float)
-              first = Image.open(next(iter(items.values())))
-              TW = 320; TH = max(1, int(first.height * TW / first.width)); LH = 18
-              sheet = Image.new("RGB", (TW * len(ds), (TH + LH) * len(vs)), "white")
-              dr = ImageDraw.Draw(sheet)
-              for r, v in enumerate(vs):
-                  for c, d in enumerate(ds):
-                      f = items.get((v, d))
-                      if not f:
-                          continue
-                      im = Image.open(f).convert("RGB").resize((TW, TH))
-                      sheet.paste(im, (c * TW, r * (TH + LH) + LH))
-                      dr.text((c * TW + 4, r * (TH + LH) + 3), f"v{v}  denoise {d}", fill="black")
-              sheet.save(sd + "_contact_sheet.jpg", quality=88)
-          PY
+          find final -type f | sort
           7z a -tzip -mem=AES256 -p"$ZIP_PASSWORD" inpaint-results.zip final/results > /dev/null
 
       - uses: actions/upload-artifact@v4
