@@ -28,29 +28,53 @@ on:
         description: "Reference strength (IP-Adapter scale 0-1)"
         default: "0.7"
       mask_grow:
-        description: "Grow the mask by px"
+        description: "Grow the mask by px (at the working size)"
         default: "8"
-      tile:
-        description: "Work in tiles of this many px (context included). 0 = one crop around the whole mask"
-        default: "1024"
       fill_shape:
         description: "Fill the inside of scribbled shapes and close gaps between strokes"
         type: boolean
         default: true
-      max_tiles:
-        description: "Max tiles per image (largest mask areas first)"
-        default: "12"
+      shrink_to:
+        description: "Shrink the photo first: long side in px (the result stays this size). off = keep full size"
+        type: choice
+        default: "1600"
+        options:
+          - "off"
+          - "3200"
+          - "2560"
+          - "2048"
+          - "1600"
+          - "1280"
+      resolution:
+        description: "SD working resolution (higher = sharper and slower)"
+        type: choice
+        default: "768"
+        options:
+          - "768"
+          - "896"
+          - "1024"
+          - "1280"
+      window:
+        description: "Area SD looks at around the mask in px. auto = same as resolution (no shrinking, sharpest)"
+        type: choice
+        default: auto
+        options:
+          - auto
+          - "1024"
+          - "1280"
+          - "1536"
+          - "2048"
       steps:
         description: "Sampling steps"
         default: "25"
-      resolution:
-        description: "Work resolution (higher is slower)"
+      out_format:
+        description: "Result file format (png is lossless, best when you edit the result again)"
         type: choice
-        default: "512"
+        default: png
         options:
-          - "512"
-          - "640"
-          - "768"
+          - png
+          - webp
+          - jpg
       seed:
         description: "Base seed (blank = random)"
         default: ""
@@ -283,9 +307,10 @@ jobs:
           TOP_N: ${{ inputs.top_n }}
           REF_SCALE: ${{ inputs.ref_strength }}
           MASK_GROW: ${{ inputs.mask_grow }}
-          TILE: ${{ inputs.tile }}
           FILL: ${{ inputs.fill_shape }}
-          MAXT: ${{ inputs.max_tiles }}
+          SHRINK: ${{ inputs.shrink_to }}
+          WINDOW: ${{ inputs.window }}
+          OUTFMT: ${{ inputs.out_format }}
           STEPS: ${{ inputs.steps }}
           RES: ${{ inputs.resolution }}
           ONLY: ${{ inputs.only }}
@@ -301,7 +326,7 @@ jobs:
           DEN = [float(x) for x in E["DENOISE"].replace(" ", "").split(",") if x]
           MODE, TOPN, SCALE = E["REF_MODE"], int(E["TOP_N"]), float(E["REF_SCALE"])
           GROW, STEPS, RES = int(E["MASK_GROW"]), int(E["STEPS"]), int(E["RES"])
-          TILE, FILL, MAXT = int(E["TILE"]), E["FILL"] == "true", int(E["MAXT"])
+          FILL, SHRINK, WINDOW, OUTFMT = E["FILL"] == "true", E["SHRINK"], E["WINDOW"], E["OUTFMT"]
           ONLY = E.get("ONLY", "").strip()
           torch.set_num_threads(os.cpu_count() or 4)
           EXT = (".jpg", ".jpeg", ".png", ".webp", ".bmp")
@@ -416,6 +441,43 @@ jobs:
               print(f"Marker color {color}, opacity about {strength:.0%}, mask covers {share:.1%} of the image", flush=True)
               return m
 
+          def shrink_mask(mk, n):  # any coverage counts, so thin strokes never vanish
+              return (cv2.resize(mk, (n, n), interpolation=cv2.INTER_AREA) > 8).astype(np.uint8) * 255
+
+          def plan_windows(mask, S):
+              """Cover every mask pixel. Each window inpaints all the mask still left inside it, but only keeps
+              the pixels away from its edge; the rest waits for the next window, which already sees the finished
+              neighbour as context, so strokes continue across windows without a cut."""
+              H, W = mask.shape
+              rem = mask > 0
+              E = S // 8
+              inner = S - 2 * E
+              wins = []
+              while rem.any():
+                  ys, xs = np.nonzero(rem)
+                  i = int(np.argmin(ys.astype(np.int64) * W + xs))
+                  ay, ax = int(ys[i]), int(xs[i])
+                  sel = (ys >= ay) & (ys < ay + inner) & (xs >= ax - inner // 2) & (xs < ax - inner // 2 + inner)
+                  cx = int((xs[sel].min() + xs[sel].max() + 1) // 2); cy = int((ys[sel].min() + ys[sel].max() + 1) // 2)
+                  l = max(0, min(cx - S // 2, W - S)); t = max(0, min(cy - S // 2, H - S))
+                  x_lo = l + (E if l > 0 else 0); x_hi = l + S - (E if l + S < W else 0)
+                  y_lo = t + (E if t > 0 else 0); y_hi = t + S - (E if t + S < H else 0)
+                  keep = np.zeros_like(rem)
+                  keep[y_lo:y_hi, x_lo:x_hi] = rem[y_lo:y_hi, x_lo:x_hi]
+                  assert keep[ay, ax], "window planning failed"
+                  wins.append((l, t, S, rem[t:t + S, l:l + S].astype(np.uint8) * 255, keep[t:t + S, l:l + S].astype(np.uint8) * 255))
+                  rem &= ~keep
+              return wins
+
+          def save_img(path, arr):
+              im = Image.fromarray(arr)
+              if OUTFMT == "png":
+                  im.save(path + ".png")
+              elif OUTFMT == "webp":
+                  im.save(path + ".webp", "WEBP", lossless=True, quality=100)
+              else:
+                  im.save(path + ".jpg", quality=95)
+
           os.makedirs("results", exist_ok=True)
           for stem, op, mp in pairs:
               o = load(op)
@@ -426,10 +488,19 @@ jobs:
                       print(f"SKIP {stem}: the two images have different shapes", flush=True); continue
                   print(f"{stem}: masked image size {m.size} != original {o.size}, resizing", flush=True)
                   m = Image.fromarray(cv2.resize(np.asarray(m), (W, H), interpolation=cv2.INTER_AREA))
-              try:
+              try:  # the scribble is detected at full size, before any shrinking
                   mask = get_mask(np.asarray(o), np.asarray(m))
               except RuntimeError as ex:
                   print(f"SKIP {stem}: {ex}", flush=True); continue
+              oa = np.asarray(o)
+              if SHRINK != "off" and max(W, H) > int(SHRINK):
+                  k = int(SHRINK) / max(W, H)
+                  dim = (max(1, round(W * k)), max(1, round(H * k)))
+                  oa = cv2.resize(oa, dim, interpolation=cv2.INTER_AREA)
+                  mask = (cv2.resize(mask, dim, interpolation=cv2.INTER_AREA) > 8).astype(np.uint8) * 255
+                  print(f"{stem}: shrunk {W}x{H} -> {dim[0]}x{dim[1]} (the result stays this size)", flush=True)
+                  W, H = dim
+              o = Image.fromarray(oa)
               if FILL:  # close gaps between strokes and fill the inside of scribbled shapes
                   kc = max(9, int(max(W, H) * 0.008)) // 2 * 2 + 1
                   mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (kc, kc)))
@@ -438,32 +509,18 @@ jobs:
               if GROW > 0:
                   kz = 2 * GROW + 1
                   mask = cv2.dilate(mask, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (kz, kz)))
+              if mask.max() == 0:
+                  print(f"SKIP {stem}: mask vanished after shrinking", flush=True); continue
               ys, xs = np.where(mask > 0)
-              bx0, bx1, by0, by1 = xs.min(), xs.max() + 1, ys.min(), ys.max() + 1
-              print(f"{stem}: image {W}x{H}, mask covers {100.0 * (mask > 0).mean():.2f}%, bbox x {bx0}-{bx1}, y {by0}-{by1}", flush=True)
+              print(f"{stem}: working size {W}x{H}, mask covers {100.0 * (mask > 0).mean():.2f}%, bbox x {xs.min()}-{xs.max() + 1}, y {ys.min()}-{ys.max() + 1}", flush=True)
 
-              # split the mask into cells; every mask pixel is handled in exactly one cell
-              if TILE > 0:
-                  C = max(64, TILE // 2)
-                  cells = []
-                  for cy in range(by0 // C * C, by1, C):
-                      for cx in range(bx0 // C * C, bx1, C):
-                          n = int((mask[cy:cy + C, cx:cx + C] > 0).sum())
-                          if n >= max(30, 0.002 * C * C):
-                              cells.append((cx, cy, min(W, cx + C), min(H, cy + C), n))
-                  if len(cells) > MAXT:
-                      print(f"{stem}: {len(cells)} tiles needed, doing the {MAXT} with the most mask (raise max_tiles for more)", flush=True)
-                      cells = sorted(cells, key=lambda c: -c[4])[:MAXT]
-                  cells.sort(key=lambda c: (c[1], c[0]))
-              else:
-                  cells = [(bx0, by0, bx1, by1, 0)]
+              S = min(RES if WINDOW == "auto" else int(WINDOW), W, H)
+              S = max(S, 64)
+              wins = plan_windows(mask, S)
+              covered = sum(int((w[4] > 0).sum()) for w in wins)
+              print(f"{stem}: {len(wins)} window(s) of {S}px, mask handled: {100.0 * covered / int((mask > 0).sum()):.1f}%", flush=True)
 
-              def shrink_mask(mk, n):  # any coverage counts, so thin strokes never vanish
-                  return (cv2.resize(mk, (n, n), interpolation=cv2.INTER_AREA) > 8).astype(np.uint8) * 255
-
-              ext = ".png" if op.lower().endswith(".png") else ".jpg"
               od = f"results/{stem}"; os.makedirs(od, exist_ok=True)
-              oa = np.asarray(o)
               if VER == 1:  # debug: what was detected
                   ov = oa.astype(np.float32)
                   ov[mask > 0] = ov[mask > 0] * 0.4 + np.array([255, 0, 0]) * 0.6
@@ -471,29 +528,15 @@ jobs:
                   dbg.save(f"{od}/_debug_mask_overlay.jpg", quality=85)
 
               info = []
-              for k, (cx0, cy0, cx1, cy1, _) in enumerate(cells):
-                  sub = mask[cy0:cy1, cx0:cx1]
-                  ys2, xs2 = np.nonzero(sub)
-                  if len(xs2) == 0:
-                      continue
-                  mx, my = cx0 + (xs2.min() + xs2.max()) // 2, cy0 + (ys2.min() + ys2.max()) // 2
-                  if TILE > 0:
-                      side = min(TILE, W, H)
-                  else:
-                      ex = max(xs2.max() - xs2.min(), ys2.max() - ys2.min()) + 1
-                      side = int(min(max(ex * 1.5, ex + 192, 64), min(W, H)))
-                  l = max(0, min(int(mx - side / 2), W - side)); t = max(0, min(int(my - side / 2), H - side))
-                  mk = np.zeros((side, side), np.uint8)
-                  mk[cy0 + ys2 - t, cx0 + xs2 - l] = 255
+              for k, (l, t, side, mk, keep) in enumerate(wins):
                   oc0 = o.crop((l, t, l + side, t + side))
                   # auto match: neutral fill of the hole, compare the surroundings to every reference crop
-                  ctx = cv2.inpaint(np.asarray(oc0.resize((256, 256), Image.LANCZOS)),
-                                    shrink_mask(mk, 256), 5, cv2.INPAINT_TELEA)
+                  ctx = cv2.inpaint(np.asarray(oc0.resize((256, 256), Image.LANCZOS)), shrink_mask(mk, 256), 5, cv2.INPAINT_TELEA)
                   q = torch.nn.functional.normalize(emb(Image.fromarray(ctx)), dim=-1)
                   sims = (R @ q.T).squeeze(1)
                   idx = sorted(full_idx) if MODE == "all" else pick(sims, TOPN)
-                  if k < 4 or VER == 1:
-                      print(f"{stem} tile {k + 1}/{len(cells)} at x {l}, y {t}, size {side}: reference parts used:", flush=True)
+                  if VER == 1 and k < 3:
+                      print(f"{stem} window {k + 1}/{len(wins)} at x {l}, y {t}: reference parts used:", flush=True)
                       for i in idx[:20]:
                           nm, b, w_, h_ = meta[i]
                           print("   ", nm, "box", b, "of", (w_, h_), "score", round(float(sims[i]), 3), flush=True)
@@ -501,9 +544,8 @@ jobs:
                   ip = torch.stack([torch.zeros_like(pos), pos])  # (2,1,D): negative + positive
                   sig = max(2.0, side / 120)
                   kk = int(sig * 3) * 2 + 1
-                  al = cv2.GaussianBlur(cv2.dilate(mk, np.ones((kk, kk), np.uint8)).astype(np.float32) / 255, (0, 0), sig)[..., None]
+                  al = cv2.GaussianBlur(cv2.dilate(keep, np.ones((kk, kk), np.uint8)).astype(np.float32) / 255, (0, 0), sig)[..., None]
                   info.append((k, l, t, side, mk, ip, al))
-              print(f"{stem}: {len(info)} tile(s) x {len(DEN)} denoise value(s) to generate", flush=True)
 
               for d in DEN:
                   full = oa.copy()
@@ -516,18 +558,17 @@ jobs:
                       out = pipe(prompt=PROMPT, negative_prompt=NEG, image=ic, mask_image=mc,
                                  ip_adapter_image_embeds=[ip], strength=d, num_inference_steps=STEPS,
                                  guidance_scale=7.5, height=RES, width=RES, generator=gen).images[0]
-                      if VER == 1:
-                          ic.save(f"{od}/_debug_t{k + 1:02d}_input.jpg", quality=90)
-                          mc.save(f"{od}/_debug_t{k + 1:02d}_mask.png")
-                          out.save(f"{od}/_debug_t{k + 1:02d}_raw_d{d:.2f}.jpg", quality=90)
+                      if VER == 1 and k < 8:
+                          ic.save(f"{od}/_debug_w{k + 1:02d}_input.jpg", quality=90)
+                          mc.save(f"{od}/_debug_w{k + 1:02d}_mask.png")
+                          out.save(f"{od}/_debug_w{k + 1:02d}_raw_d{d:.2f}.jpg", quality=90)
                       o2 = np.asarray(out.resize((side, side), Image.LANCZOS)).astype(np.float32)
                       base = full[t:t + side, l:l + side].astype(np.float32)
                       full[t:t + side, l:l + side] = (o2 * al + base * (1 - al)).clip(0, 255).astype(np.uint8)
-                      print(f"  d={d:.2f} tile {n}/{len(info)} done ({time.time() - t0:.0f}s so far)", flush=True)
-                  fn = f"{od}/v{VER:03d}_d{d:.2f}{ext}"
-                  Image.fromarray(full).save(fn, quality=95)
+                      print(f"  d={d:.2f} window {n}/{len(info)} done ({time.time() - t0:.0f}s so far)", flush=True)
+                  save_img(f"{od}/v{VER:03d}_d{d:.2f}", full)
                   chg = np.abs(full.astype(np.int16) - oa.astype(np.int16)).max(2)
-                  print(f"saved {fn}  (changed pixels: {100.0 * (chg > 10).mean():.2f}% of image, mean change inside mask: {chg[mask > 0].mean():.1f})", flush=True)
+                  print(f"saved v{VER:03d}_d{d:.2f}  (changed pixels: {100.0 * (chg > 10).mean():.2f}% of image, mean change inside mask: {chg[mask > 0].mean():.1f})", flush=True)
           PY
           python3 run.py
 
