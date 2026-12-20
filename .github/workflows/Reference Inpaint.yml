@@ -13,8 +13,8 @@ on:
         description: "Number of versions (seeds), 1-100"
         default: "2"
       denoise:
-        description: "Denoise values, comma separated (low = stays close to the photo, 1.0 = free redraw from your prompt)"
-        default: "0.8,1.0"
+        description: "Denoise for every version (low = stays close to the photo, 1.0 = free redraw from your prompt)"
+        default: "0.85"
       engine:
         description: "Model: coco-sdxl = coco style NoobAI XL v6.0 (prompts, heavy on CPU), sd15-inpaint = the old SD 1.5 inpainting model"
         type: choice
@@ -62,7 +62,7 @@ on:
       shrink_to:
         description: "Shrink the photo first: long side in px (the result stays this size). off = keep full size"
         type: choice
-        default: "1600"
+        default: "off"
         options:
           - "off"
           - "3200"
@@ -111,8 +111,8 @@ on:
         type: boolean
         default: false
       parallel:
-        description: "Max parallel runners"
-        default: "10"
+        description: "Max parallel runners (the free plan runs about 20 at a time)"
+        default: "20"
 
 permissions:
   contents: read
@@ -525,7 +525,7 @@ jobs:
 
           E = os.environ
           VER = int(E["VER"]); SEED = int(E["SEED"]) + VER
-          DEN = [float(x) for x in E["DENOISE"].replace(" ", "").split(",") if x]
+          DEN = [float(E["DENOISE"].replace(" ", "").split(",")[0])]  # one value for every version
           MODE, TOPN, SCALE = E["REF_MODE"], int(E["TOP_N"]), float(E["REF_SCALE"])
           GROW, STEPS, RES = int(E["MASK_GROW"]), int(E["STEPS"]), int(E["RES"])
           FILL, SHRINK, WINDOW, OUTFMT = E["FILL"] == "true", E["SHRINK"], E["WINDOW"], E["OUTFMT"]
@@ -732,7 +732,9 @@ jobs:
               covered = sum(int((w[4] > 0).sum()) for w in wins)
               print(f"{stem}: {len(wins)} window(s) of {S}px, mask handled: {100.0 * covered / int((mask > 0).sum()):.1f}%", flush=True)
 
-              od = f"results/{stem}"; os.makedirs(od, exist_ok=True)
+              od = f"results/_debug/{stem}"  # only used when debug_files is on
+              if DEBUG:
+                  os.makedirs(od, exist_ok=True)
               if DEBUG and VER == 1:  # debug: what was detected
                   ov = oa.astype(np.float32)
                   ov[mask > 0] = ov[mask > 0] * 0.4 + np.array([255, 0, 0]) * 0.6
@@ -793,9 +795,9 @@ jobs:
                       base = full[t:t + side, l:l + side].astype(np.float32)
                       full[t:t + side, l:l + side] = (o2 * al + base * (1 - al)).clip(0, 255).astype(np.uint8)
                       print(f"  d={d:.2f} window {n}/{len(info)} done ({time.time() - t0:.0f}s so far)", flush=True)
-                  save_img(f"{od}/v{VER:03d}_d{d:.2f}", full)
+                  save_img(f"results/{stem}_v{VER:03d}_d{d:.2f}", full)
                   chg = np.abs(full.astype(np.int16) - oa.astype(np.int16)).max(2)
-                  print(f"saved v{VER:03d}_d{d:.2f}  (changed pixels: {100.0 * (chg > 10).mean():.2f}% of image, mean change inside mask: {chg[mask > 0].mean():.1f})", flush=True)
+                  print(f"saved {stem}_v{VER:03d}_d{d:.2f}  (changed pixels: {100.0 * (chg > 10).mean():.2f}% of image, mean change inside mask: {chg[mask > 0].mean():.1f})", flush=True)
           PY
           python3 run.py
 
@@ -813,13 +815,11 @@ jobs:
     needs: run
     if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
+    permissions:
+      actions: write
     env:
       ZIP_PASSWORD: ${{ secrets.ZIP_PASSWORD }}
     steps:
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.11"
-
       - uses: actions/download-artifact@v4
         with:
           pattern: part-*
@@ -832,11 +832,20 @@ jobs:
           mkdir final
           for z in parts/*.zip; do 7z x -p"$ZIP_PASSWORD" -y -ofinal "$z" > /dev/null; done
           find final -type f | sort
-          7z a -tzip -mem=AES256 -p"$ZIP_PASSWORD" inpaint-results.zip final/results > /dev/null
+          cd final/results && 7z a -tzip -mem=AES256 -p"$ZIP_PASSWORD" ../../inpaint-results.zip . > /dev/null
 
       - uses: actions/upload-artifact@v4
         with:
-          name: inpaint-results
+          name: Reference Inpaint #${{ github.run_number }}
           path: inpaint-results.zip
           retention-days: 1
           compression-level: 0
+
+      - name: Remove the helper artifacts (only the result stays)
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts" --paginate \
+            -q '.artifacts[] | select((.name | startswith("part-")) or .name == "refs-emb") | .id' |
+          while read -r id; do gh api -X DELETE "repos/$GITHUB_REPOSITORY/actions/artifacts/$id" > /dev/null; done
