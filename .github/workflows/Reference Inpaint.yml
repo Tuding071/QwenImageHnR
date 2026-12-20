@@ -426,6 +426,7 @@ jobs:
           path: refs-emb.zip
           retention-days: 1
           compression-level: 0
+          overwrite: true
 
   run:
     needs: [setup, embed]
@@ -810,13 +811,12 @@ jobs:
           path: part-${{ matrix.ver }}.zip
           retention-days: 1
           compression-level: 0
+          overwrite: true
 
   merge:
     needs: run
     if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
-    permissions:
-      actions: write
     env:
       ZIP_PASSWORD: ${{ secrets.ZIP_PASSWORD }}
     steps:
@@ -836,16 +836,8 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: Reference Inpaint #${{ github.run_number }}
+          name: "Reference Inpaint #${{ github.run_number }}"
           path: inpaint-results.zip
           retention-days: 1
           compression-level: 0
-
-      - name: Remove the helper artifacts (only the result stays)
-        continue-on-error: true
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts" --paginate \
-            -q '.artifacts[] | select((.name | startswith("part-")) or .name == "refs-emb") | .id' |
-          while read -r id; do gh api -X DELETE "repos/$GITHUB_REPOSITORY/actions/artifacts/$id" > /dev/null; done
+          overwrite: true
