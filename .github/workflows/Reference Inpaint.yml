@@ -90,8 +90,8 @@ on:
           - "1536"
           - "2048"
       steps:
-        description: "Sampling steps"
-        default: "28"
+        description: "Sampling steps (20-28 is the usual range for anime SDXL models)"
+        default: "20"
       out_format:
         description: "Result file format (png is lossless, best when you edit the result again)"
         type: choice
