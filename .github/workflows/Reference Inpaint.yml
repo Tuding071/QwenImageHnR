@@ -31,6 +31,10 @@ on:
       guidance:
         description: "How strongly to follow the prompt (auto = 5.5 for coco-sdxl, 7.5 for sd15)"
         default: "auto"
+      fast_guidance:
+        description: "SPEED-UP (coco-sdxl only): turn the prompt guidance off for the second half of the steps. Makes a run about 25% faster with little visible change, since late steps only polish. Off = normal. Not used when reference zips are present"
+        type: boolean
+        default: false
       prediction:
         description: "coco-sdxl only: how the model predicts noise. auto reads it from the model file; change only if pictures look burnt or grey"
         type: choice
@@ -75,6 +79,7 @@ on:
         type: choice
         default: "768"
         options:
+          - "512"
           - "768"
           - "896"
           - "1024"
@@ -518,6 +523,7 @@ jobs:
           NEG_IN: ${{ inputs.negative_prompt }}
           GUIDE_IN: ${{ inputs.guidance }}
           PRED_IN: ${{ inputs.prediction }}
+          FAST_CFG: ${{ inputs.fast_guidance }}
         run: |
           cat > run.py <<'PY'
           import os, sys, time, json
@@ -541,6 +547,9 @@ jobs:
           else:
               PROMPT = E.get("PROMPT_IN", "").strip() or "seamless, natural, highly detailed, sharp focus"
           NEG = E.get("NEG_IN", "").strip()
+          FAST_CFG = E.get("FAST_CFG", "false") == "true" and SDXL and not USE_REFS
+          if E.get("FAST_CFG", "false") == "true" and not FAST_CFG:
+              print("fast_guidance is off here: it needs the coco-sdxl engine and no reference zips", flush=True)
           GUIDE = (5.5 if SDXL else 7.5) if E.get("GUIDE_IN", "auto") == "auto" else float(E["GUIDE_IN"])
           print(f"engine {ENGINE}, references {'on' if USE_REFS else 'off'}, prompt: {PROMPT!r}", flush=True)
 
@@ -787,7 +796,25 @@ jobs:
                                 num_inference_steps=STEPS, guidance_scale=GUIDE, height=RES, width=RES, generator=gen)
                       if ip is not None:
                           kw["ip_adapter_image_embeds"] = [ip]
-                      out = pipe(**kw).images[0]
+                      out = None
+                      if FAST_CFG:
+                          def cut_guidance(p, i, t, c):
+                              if i == int(p.num_timesteps * 0.5):  # second half: one model pass per step instead of two
+                                  for key in ("prompt_embeds", "add_text_embeds", "add_time_ids", "mask", "masked_image_latents"):
+                                      v = c.get(key)
+                                      if v is not None and v.shape[0] % 2 == 0:
+                                          c[key] = v.chunk(2)[-1]
+                                  p._guidance_scale = 0.0
+                              return c
+                          names = [x for x in ("prompt_embeds", "add_text_embeds", "add_time_ids", "mask", "masked_image_latents")
+                                   if x in getattr(pipe, "_callback_tensor_inputs", [])]
+                          try:
+                              out = pipe(callback_on_step_end=cut_guidance, callback_on_step_end_tensor_inputs=names, **kw).images[0]
+                          except Exception as ex:
+                              print(f"  fast_guidance failed ({ex!r}) - redoing this window the normal way", flush=True)
+                              kw["generator"] = torch.Generator("cpu").manual_seed(SEED + k)
+                      if out is None:
+                          out = pipe(**kw).images[0]
                       if DEBUG and VER == 1 and k < 8:
                           ic.save(f"{od}/_debug_w{k + 1:02d}_input.jpg", quality=90)
                           mc.save(f"{od}/_debug_w{k + 1:02d}_mask.png")
