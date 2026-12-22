@@ -16,11 +16,12 @@ on:
         description: "Denoise for every version (low = stays close to the photo, 1.0 = free redraw from your prompt)"
         default: "0.85"
       engine:
-        description: "Model: coco-sdxl = coco style NoobAI XL v6.0 (prompts, heavy on CPU), sd15-inpaint = the old SD 1.5 inpainting model"
+        description: "Model: coco-sdxl = coco style NoobAI XL v6.0 (prompts, heavy on CPU), cinnamon-sd15 = Cinnamon Mix (anime SD 1.5, light and fast, best at 512, keep prompts simple), sd15-inpaint = the old SD 1.5 inpainting model"
         type: choice
         default: coco-sdxl
         options:
           - coco-sdxl
+          - cinnamon-sd15
           - sd15-inpaint
       prompt:
         description: "What to draw inside the mask (anime tags work, e.g. 'closed eye, eyelashes'). Blank = just continue the surroundings"
@@ -185,14 +186,21 @@ jobs:
           python3 - <<'PY'
           import os
           from huggingface_hub import snapshot_download
-          sdxl = os.environ["ENGINE"] == "coco-sdxl"
+          eng = os.environ["ENGINE"]
+          sdxl = eng == "coco-sdxl"
           refs = os.environ["HAS_REFS"] == "true"
           sd = ["feature_extractor/*"]
           ip = []
           if refs:
               ip = ["models/image_encoder/config.json", "models/image_encoder/model.safetensors"]
               ip.append("sdxl_models/ip-adapter_sdxl_vit-h.safetensors" if sdxl else "models/ip-adapter_sd15.bin")
-          if not sdxl:
+          if eng == "cinnamon-sd15":  # small configs of SD 1.5 + the single Cinnamon Mix file (2.1 GB)
+              snapshot_download("stable-diffusion-v1-5/stable-diffusion-v1-5", allow_patterns=[
+                  "model_index.json", "scheduler/*", "tokenizer/*", "text_encoder/config.json",
+                  "unet/config.json", "vae/config.json", "feature_extractor/*"])
+              from huggingface_hub import hf_hub_download
+              print("cinnamon file:", hf_hub_download("nuigurumi/cinnamon_mix", "Cinnamon_mix_fixed.safetensors"))
+          if eng == "sd15-inpaint":
               sd += ["model_index.json", "scheduler/*", "tokenizer/*",
                      "text_encoder/config.json", "text_encoder/model.fp16.safetensors",
                      "unet/config.json", "unet/diffusion_pytorch_model.fp16.safetensors",
@@ -597,6 +605,17 @@ jobs:
                   if USE_REFS:
                       p.load_ip_adapter("h94/IP-Adapter", subfolder="sdxl_models",
                                         weight_name="ip-adapter_sdxl_vit-h.safetensors", image_encoder_folder=None)
+                      p.set_ip_adapter_scale(SCALE)
+              elif ENGINE == "cinnamon-sd15":
+                  from diffusers import StableDiffusionInpaintPipeline, DPMSolverMultistepScheduler
+                  from huggingface_hub import hf_hub_download
+                  path = hf_hub_download("nuigurumi/cinnamon_mix", "Cinnamon_mix_fixed.safetensors")
+                  p = StableDiffusionInpaintPipeline.from_single_file(
+                      path, torch_dtype=torch.float32, config="stable-diffusion-v1-5/stable-diffusion-v1-5",
+                      safety_checker=None, requires_safety_checker=False)
+                  p.scheduler = DPMSolverMultistepScheduler.from_config(p.scheduler.config, use_karras_sigmas=True)
+                  if USE_REFS:
+                      p.load_ip_adapter("h94/IP-Adapter", subfolder="models", weight_name="ip-adapter_sd15.bin")
                       p.set_ip_adapter_scale(SCALE)
               else:
                   from diffusers import StableDiffusionInpaintPipeline, DPMSolverMultistepScheduler
