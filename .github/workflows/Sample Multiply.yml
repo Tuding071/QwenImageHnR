@@ -1,0 +1,373 @@
+name: Sample Multiply
+
+# Makes many variants of ONE detail picture (to collect training pictures for a LoRA).
+# Repo layout:
+#   TobeMultiply/*.zip   encrypted zip(s) with the cropped detail picture (one picture is the normal case)
+# Secrets: ZIP_PASSWORD (opens the zip, encrypts the result)
+#          CIVITAI_TOKEN (optional, only a fallback if the torrent download of the coco model fails)
+# Every picture keeps the exact size of your picture. Result = one encrypted artifact "Multiply #<run>".
+
+on:
+  workflow_dispatch:
+    inputs:
+      count:
+        description: "How many pictures to make in this run (each one gets its own runner)"
+        type: choice
+        default: "5"
+        options: ["1", "2", "3", "4", "5", "6", "7", "8", "9", "10"]
+      engine:
+        description: "Model: coco-sdxl = coco style NoobAI XL v6.0 (best, slow), cinnamon-sd15 = Cinnamon Mix (anime SD 1.5, much faster)"
+        type: choice
+        default: coco-sdxl
+        options:
+          - coco-sdxl
+          - cinnamon-sd15
+      prompt:
+        description: "Prompt. Picture 1 uses the first, picture 2 the second ... Separate several prompts with |  (they repeat if there are fewer than pictures)"
+        default: ""
+      negative_prompt:
+        description: "What to avoid"
+        default: "worst quality, low quality, lowres, bad anatomy, jpeg artifacts, signature, watermark, text, blurry"
+      denoise:
+        description: "How far it may move away from your picture. 0.3 = almost the same, 0.5 = same detail new look, 0.7+ = big changes (detail may drift)"
+        default: "0.5"
+      steps:
+        description: "Sampling steps. Only denoise x steps are really run (30 steps at 0.5 = 15 real steps)"
+        default: "30"
+      guidance:
+        description: "How strongly to follow the prompt (auto = 5.5 for coco-sdxl, 7.5 for cinnamon-sd15)"
+        default: auto
+      out_format:
+        description: "Picture format"
+        type: choice
+        default: png
+        options:
+          - png
+          - webp
+          - jpg
+      captions:
+        description: "Also write a .txt next to every picture with its prompt (handy as LoRA caption)"
+        type: boolean
+        default: true
+      seed:
+        description: "Base seed (blank = random). Picture N uses seed + N"
+        default: ""
+
+permissions:
+  contents: read
+
+env:
+  PYTHONUNBUFFERED: "1"
+  COCO_KEY: coco-noobai-v60-safetensors-v1
+  COCO_SHA256: 6C911E355E7DCD0E6CAD16404A54AE1937CB06342136186774BA710F0C5D87AE
+
+jobs:
+  setup:
+    runs-on: ubuntu-latest
+    outputs:
+      list: ${{ steps.plan.outputs.list }}
+      seed: ${{ steps.plan.outputs.seed }}
+      hf_key: ${{ steps.plan.outputs.hf_key }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Plan pictures and seed
+        id: plan
+        env:
+          COUNT: ${{ inputs.count }}
+          SEED_IN: ${{ inputs.seed }}
+          ENGINE: ${{ inputs.engine }}
+        run: |
+          shopt -s nullglob
+          zips=(TobeMultiply/*.zip TobeMultiply/*.7z)
+          [ ${#zips[@]} -gt 0 ] || { echo "No zip found in TobeMultiply/"; exit 1; }
+          echo "list=$(python3 -c "import json,os;print(json.dumps(list(range(1,int(os.environ['COUNT'])+1))))")" >> "$GITHUB_OUTPUT"
+          SEED="$SEED_IN"
+          if [ -z "$SEED" ]; then SEED=$((RANDOM*32768+RANDOM)); fi
+          echo "seed=$SEED" >> "$GITHUB_OUTPUT"
+          echo "hf_key=hf-$ENGINE-false-v2" >> "$GITHUB_OUTPUT"
+          echo "Base seed: $SEED, pictures: $COUNT, engine: $ENGINE, zips: ${#zips[@]}"
+
+      - name: Free disk space
+        if: inputs.engine == 'coco-sdxl'
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /opt/hostedtoolcache/CodeQL /usr/local/.ghcup 2>/dev/null || true
+          df -h /
+
+      # same cache keys as the Reference Inpaint workflow, so the models are shared between both
+      - name: Cache small models
+        id: cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/huggingface
+          key: ${{ steps.plan.outputs.hf_key }}
+
+      - name: Download small models (only on cache miss)
+        if: steps.cache.outputs.cache-hit != 'true'
+        env:
+          ENGINE: ${{ inputs.engine }}
+        run: |
+          pip install -q huggingface_hub
+          python3 - <<'PY'
+          import os
+          from huggingface_hub import snapshot_download, hf_hub_download
+          eng = os.environ["ENGINE"]
+          snapshot_download("stable-diffusion-v1-5/stable-diffusion-inpainting", allow_patterns=["feature_extractor/*"])
+          if eng == "cinnamon-sd15":  # small configs of SD 1.5 + the single Cinnamon Mix file (2.1 GB)
+              snapshot_download("stable-diffusion-v1-5/stable-diffusion-v1-5", allow_patterns=[
+                  "model_index.json", "scheduler/*", "tokenizer/*", "text_encoder/config.json",
+                  "unet/config.json", "vae/config.json", "feature_extractor/*"])
+              print("cinnamon file:", hf_hub_download("nuigurumi/cinnamon_mix", "Cinnamon_mix_fixed.safetensors"))
+          if eng == "coco-sdxl":  # only the small config files, the weights come from the single coco file
+              snapshot_download("stabilityai/stable-diffusion-xl-base-1.0", allow_patterns=[
+                  "model_index.json", "scheduler/*", "tokenizer/*", "tokenizer_2/*",
+                  "text_encoder/config.json", "text_encoder_2/config.json", "unet/config.json", "vae/config.json"])
+          PY
+
+      # ---- the coco model (6.85 GB): downloaded once by torrent, then kept in the cache ----
+      - name: Cache the coco model
+        if: inputs.engine == 'coco-sdxl'
+        id: coco
+        uses: actions/cache@v4
+        with:
+          path: ~/models/coco.safetensors
+          key: ${{ env.COCO_KEY }}
+
+      - name: Download the coco model by torrent
+        if: inputs.engine == 'coco-sdxl' && steps.coco.outputs.cache-hit != 'true'
+        env:
+          CIVITAI_TOKEN: ${{ secrets.CIVITAI_TOKEN }}
+        run: |
+          mkdir -p ~/models dl
+          sudo apt-get install -y -q aria2 > /dev/null
+          MAGNET="magnet:?xt=urn:btih:CCB877FDB2827E1ED8AED5793233C4CDA7CD28A6&dn=cocoStyleNoobaiXL_v60.safetensors"
+          for t in udp://tracker.opentrackr.org:1337/announce udp://open.demonii.com:1337/announce udp://open.stealth.si:80/announce udp://tracker.torrent.eu.org:451/announce udp://tracker.qu.ax:6969/announce udp://tracker.bittor.pw:1337/announce udp://exodus.desync.com:6969/announce udp://tracker.torrent.eu.org:451/announce; do
+            MAGNET="$MAGNET&tr=$t"
+          done
+          # gives up when nothing arrives for 10 minutes, or after 70 minutes in total
+          timeout 70m aria2c --seed-time=0 --bt-stop-timeout=600 --enable-dht=true --bt-max-peers=100 \
+            --file-allocation=none --summary-interval=60 --max-connection-per-server=1 --dir=dl "$MAGNET" || echo "torrent download did not finish"
+          F=$(find dl -type f -name '*.safetensors' -size +6G | head -1)
+          if [ -z "$F" ] && [ -n "$CIVITAI_TOKEN" ]; then
+            echo "Torrent failed - trying CivitAI (version 2701457)"
+            curl -fL --retry 3 -H "Authorization: Bearer $CIVITAI_TOKEN" -o dl/coco.safetensors "https://civitai.com/api/download/models/2701457" || true
+            F=$(find dl -type f -name '*.safetensors' -size +6G | head -1)
+          fi
+          [ -n "$F" ] || { echo "Could not download the coco model (no seeders? add a CIVITAI_TOKEN secret as fallback, or switch engine to cinnamon-sd15)"; exit 1; }
+          SUM=$(sha256sum "$F" | cut -d' ' -f1 | tr a-f A-F)
+          echo "sha256 $SUM"
+          [ "$SUM" = "$COCO_SHA256" ] || { echo "Checksum does not match the expected file - refusing to use it"; exit 1; }
+          mv "$F" ~/models/coco.safetensors
+          rm -rf dl
+          ls -la ~/models
+
+  run:
+    needs: setup
+    if: ${{ !failure() && !cancelled() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix:
+        ver: ${{ fromJSON(needs.setup.outputs.list) }}
+    env:
+      ZIP_PASSWORD: ${{ secrets.ZIP_PASSWORD }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Free disk space and add swap (the coco model needs about 14 GB of memory)
+        if: inputs.engine == 'coco-sdxl'
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /opt/hostedtoolcache/CodeQL /usr/local/.ghcup 2>/dev/null || true
+          sudo swapoff -a || true
+          sudo fallocate -l 12G /mnt/swapfile && sudo chmod 600 /mnt/swapfile && sudo mkswap /mnt/swapfile > /dev/null && sudo swapon /mnt/swapfile
+          free -h; df -h /
+
+      - name: Restore small models
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.cache/huggingface
+          key: ${{ needs.setup.outputs.hf_key }}
+
+      - name: Restore the coco model
+        if: inputs.engine == 'coco-sdxl'
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/models/coco.safetensors
+          key: ${{ env.COCO_KEY }}
+          fail-on-cache-miss: true
+
+      - name: Install
+        run: |
+          pip install -q torch --index-url https://download.pytorch.org/whl/cpu
+          pip install -q diffusers transformers accelerate safetensors huggingface_hub pillow numpy
+          command -v 7z >/dev/null || sudo apt-get install -y -q p7zip-full
+
+      - name: Open encrypted zips
+        run: |
+          shopt -s nullglob
+          mkdir -p work/in
+          n=0
+          for z in TobeMultiply/*.zip TobeMultiply/*.7z; do
+            n=$((n+1)); 7z x -p"$ZIP_PASSWORD" -y -o"work/in/z$n" "$z" > /dev/null
+          done
+          [ "$n" -gt 0 ] || { echo "No zip found in TobeMultiply/"; exit 1; }
+
+      - name: Make the picture
+        env:
+          VER: ${{ matrix.ver }}
+          SEED: ${{ needs.setup.outputs.seed }}
+          RUN: ${{ github.run_number }}
+          DENOISE: ${{ inputs.denoise }}
+          STEPS: ${{ inputs.steps }}
+          ENGINE: ${{ inputs.engine }}
+          PROMPT_IN: ${{ inputs.prompt }}
+          NEG_IN: ${{ inputs.negative_prompt }}
+          GUIDE_IN: ${{ inputs.guidance }}
+          OUTFMT: ${{ inputs.out_format }}
+          CAPTIONS: ${{ inputs.captions }}
+        run: |
+          cat > run.py <<'PY'
+          import os, time, math
+          import numpy as np, torch
+          from PIL import Image, ImageOps
+
+          E = os.environ
+          VER, RUN = int(E["VER"]), E["RUN"]
+          SEED = int(E["SEED"]) + VER
+          D = min(1.0, max(0.05, float(E["DENOISE"])))
+          STEPS = max(int(E["STEPS"]), math.ceil(1 / D))  # at least one real step
+          ENGINE = E["ENGINE"]
+          SDXL = ENGINE == "coco-sdxl"
+          OUTFMT, CAPT = E["OUTFMT"], E["CAPTIONS"] == "true"
+          torch.set_num_threads(os.cpu_count() or 4)
+          EXT = (".jpg", ".jpeg", ".png", ".webp", ".bmp")
+
+          prompts = [x.strip() for x in E.get("PROMPT_IN", "").split("|") if x.strip()]
+          USER_PROMPT = prompts[(VER - 1) % len(prompts)] if prompts else ""
+          if SDXL:
+              PROMPT = ("masterpiece, best quality, newest, absurdres, highres, " + USER_PROMPT).rstrip(", ")
+          else:
+              PROMPT = USER_PROMPT or "highly detailed"
+          NEG = E.get("NEG_IN", "").strip()
+          GUIDE = (5.5 if SDXL else 7.5) if E.get("GUIDE_IN", "auto").strip() == "auto" else float(E["GUIDE_IN"])
+          print(f"picture {VER}: engine {ENGINE}, denoise {D}, steps {STEPS} (real {int(STEPS * D)}), seed {SEED}, prompt: {PROMPT!r}", flush=True)
+
+          files = []
+          for dp, _, fs in os.walk("work/in"):
+              if "__MACOSX" in dp:
+                  continue
+              files += [os.path.join(dp, f) for f in fs if f.lower().endswith(EXT) and not f.startswith(".")]
+          files.sort()
+          if not files:
+              raise SystemExit("No picture found inside the zip")
+
+          def load_pipe():
+              if SDXL:
+                  from diffusers import StableDiffusionXLImg2ImgPipeline, EulerAncestralDiscreteScheduler
+                  from safetensors import safe_open
+                  path = os.path.expanduser("~/models/coco.safetensors")
+                  with safe_open(path, "pt") as f:
+                      vpred = "v_pred" in set(f.keys())
+                  print(f"prediction type: {'v-prediction' if vpred else 'epsilon'}", flush=True)
+                  p = StableDiffusionXLImg2ImgPipeline.from_single_file(
+                      path, torch_dtype=torch.float32, config="stabilityai/stable-diffusion-xl-base-1.0")
+                  if vpred:
+                      p.scheduler = EulerAncestralDiscreteScheduler.from_config(
+                          p.scheduler.config, prediction_type="v_prediction", rescale_betas_zero_snr=True, timestep_spacing="trailing")
+                  else:
+                      p.scheduler = EulerAncestralDiscreteScheduler.from_config(p.scheduler.config)
+              else:
+                  from diffusers import StableDiffusionImg2ImgPipeline, DPMSolverMultistepScheduler
+                  from huggingface_hub import hf_hub_download
+                  path = hf_hub_download("nuigurumi/cinnamon_mix", "Cinnamon_mix_fixed.safetensors")
+                  p = StableDiffusionImg2ImgPipeline.from_single_file(
+                      path, torch_dtype=torch.float32, config="stable-diffusion-v1-5/stable-diffusion-v1-5",
+                      safety_checker=None, requires_safety_checker=False)
+                  p.scheduler = DPMSolverMultistepScheduler.from_config(p.scheduler.config, use_karras_sigmas=True)
+              p.set_progress_bar_config(disable=True)
+              return p
+
+          t0 = time.time()
+          pipe = load_pipe()
+          print(f"model loaded ({time.time() - t0:.0f}s)", flush=True)
+          os.makedirs("results", exist_ok=True)
+
+          for pth in files:
+              stem = os.path.splitext(os.path.basename(pth))[0]
+              im = ImageOps.exif_transpose(Image.open(pth)).convert("RGB")
+              W, H = im.size
+              w8, h8 = max(64, round(W / 8) * 8), max(64, round(H / 8) * 8)  # the model needs multiples of 8
+              src = im if (w8, h8) == (W, H) else im.resize((w8, h8), Image.LANCZOS)
+              if W * H > 1400 * 1400:
+                  print(f"  note: {W}x{H} is big, this will take long", flush=True)
+              print(f"{stem}: {W}x{H}, generating at {w8}x{h8}", flush=True)
+              t1 = time.time()
+              kw = dict(prompt=PROMPT, image=src, strength=D, num_inference_steps=STEPS,
+                        guidance_scale=GUIDE, generator=torch.Generator("cpu").manual_seed(SEED))
+              if NEG:
+                  kw["negative_prompt"] = NEG
+              out = pipe(**kw).images[0]
+              if out.size != (W, H):
+                  out = out.resize((W, H), Image.LANCZOS)  # back to exactly your size
+              name = f"{stem}_r{RUN}_v{VER:02d}_d{D:.2f}_s{SEED}"
+              if OUTFMT == "png":
+                  out.save(f"results/{name}.png")
+              elif OUTFMT == "webp":
+                  out.save(f"results/{name}.webp", lossless=True)
+              else:
+                  out.save(f"results/{name}.jpg", quality=95)
+              if CAPT and USER_PROMPT:
+                  open(f"results/{name}.txt", "w", encoding="utf-8").write(USER_PROMPT + "\n")
+              diff = np.abs(np.asarray(out, dtype=np.int16) - np.asarray(im, dtype=np.int16)).mean()
+              print(f"saved {name} ({time.time() - t1:.0f}s, mean change vs your picture: {diff:.1f})", flush=True)
+          PY
+          python3 run.py
+
+      - name: Encrypt part
+        run: 7z a -tzip -mem=AES256 -p"$ZIP_PASSWORD" "part-${{ matrix.ver }}.zip" results > /dev/null
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: part-${{ matrix.ver }}
+          path: part-${{ matrix.ver }}.zip
+          retention-days: 1
+          compression-level: 0
+          overwrite: true
+
+  merge:
+    needs: run
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    env:
+      ZIP_PASSWORD: ${{ secrets.ZIP_PASSWORD }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: part-*
+          merge-multiple: true
+          path: parts
+
+      - name: Combine the pictures
+        run: |
+          command -v 7z >/dev/null || sudo apt-get install -y -q p7zip-full
+          mkdir final
+          for z in parts/*.zip; do 7z x -p"$ZIP_PASSWORD" -y -ofinal "$z" > /dev/null; done
+          find final -type f | sort
+          cd final/results && 7z a -tzip -mem=AES256 -p"$ZIP_PASSWORD" ../../sample-multiply.zip . > /dev/null
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: "Multiply #${{ github.run_number }}"
+          path: sample-multiply.zip
+          retention-days: 1
+          compression-level: 0
+          overwrite: true
