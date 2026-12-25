@@ -11,8 +11,10 @@ on:
   workflow_dispatch:
     inputs:
       versions:
-        description: "Number of versions (seeds), 1-100"
-        default: "2"
+        description: "Number of versions (seeds), each one on its own runner"
+        type: choice
+        default: "1"
+        options: ["1", "2", "3", "4", "5", "6", "7", "8", "9", "10"]
       denoise:
         description: "Denoise for every version (0.2 = light polish, stays close to the photo, 1.0 = free redraw from your prompt). Only denoise x steps are really run"
         default: "0.2"
@@ -27,6 +29,10 @@ on:
         default: "auto"
       fast_guidance:
         description: "SPEED-UP: turn the prompt guidance off for the second half of the steps. Makes a run about 25% faster with little visible change, since late steps only polish. Off = normal"
+        type: boolean
+        default: false
+      speed_lora:
+        description: "SPEED-UP: use the Hyper-SD speed LoRA. Several times faster (only about 4 real steps), but prompt guidance is off so the negative prompt is ignored, and the look can change a little. Off = normal. Try one version first"
         type: boolean
         default: false
       prediction:
@@ -79,10 +85,11 @@ on:
         description: "Sampling steps (only denoise x steps are really run: 50 steps at 0.2 = 10 real steps)"
         default: "50"
       out_format:
-        description: "Result file format (png is lossless, best when you edit the result again)"
+        description: "Result file format. original = same extension and same quality as your original picture (jpg keeps its exact quality tables). png is lossless, best when you edit the result again"
         type: choice
-        default: png
+        default: original
         options:
+          - original
           - png
           - webp
           - jpg
@@ -201,6 +208,20 @@ jobs:
           rm -rf dl
           ls -la ~/models
 
+      - name: Cache the speed LoRA
+        if: inputs.speed_lora
+        id: lora
+        uses: actions/cache@v4
+        with:
+          path: ~/lora
+          key: hyper-sdxl-1step-lora-v1
+
+      - name: Download the speed LoRA (only on cache miss)
+        if: inputs.speed_lora && steps.lora.outputs.cache-hit != 'true'
+        run: |
+          pip install -q huggingface_hub
+          python3 -c "from huggingface_hub import hf_hub_download; print(hf_hub_download('ByteDance/Hyper-SD', 'Hyper-SDXL-1step-lora.safetensors', local_dir='$HOME/lora'))"
+
   run:
     needs: setup
     if: ${{ !failure() && !cancelled() }}
@@ -240,6 +261,14 @@ jobs:
           key: ${{ env.COCO_KEY }}
           fail-on-cache-miss: true
 
+      - name: Restore the speed LoRA
+        if: inputs.speed_lora
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/lora
+          key: hyper-sdxl-1step-lora-v1
+          fail-on-cache-miss: true
+
       - name: Install
         run: |
           pip install -q torch --index-url https://download.pytorch.org/whl/cpu
@@ -275,9 +304,10 @@ jobs:
           GUIDE_IN: ${{ inputs.guidance }}
           PRED_IN: ${{ inputs.prediction }}
           FAST_CFG: ${{ inputs.fast_guidance }}
+          SPEED_LORA: ${{ inputs.speed_lora }}
         run: |
           cat > run.py <<'PY'
-          import os, sys, time, json
+          import os, sys, time, json, math
           import numpy as np, cv2, torch
           from PIL import Image, ImageOps
 
@@ -295,6 +325,12 @@ jobs:
           FAST_CFG = E.get("FAST_CFG", "false") == "true"
           GUIDE = 5.5 if E.get("GUIDE_IN", "auto") == "auto" else float(E["GUIDE_IN"])
           print(f"coco-sdxl, prompt: {PROMPT!r}", flush=True)
+          SPEED = E.get("SPEED_LORA", "false") == "true"
+          GUIDE0, STEPS0, FAST0 = GUIDE, STEPS, FAST_CFG
+          if SPEED:
+              STEPS = max(4, math.ceil(4 / DEN[0]))  # about 4 real steps whatever the denoise
+              GUIDE, FAST_CFG = 0.0, False  # the speed LoRA works without prompt guidance
+              print(f"speed LoRA requested: {STEPS} steps ({int(STEPS * DEN[0])} real), guidance off", flush=True)
 
           def imgs(root):
               r = []
@@ -321,6 +357,7 @@ jobs:
           print(f"v{VER}: {len(pairs)} image(s), seed {SEED}", flush=True)
 
           def load_pipe():
+              global SPEED, STEPS, GUIDE, FAST_CFG
               from diffusers import StableDiffusionXLInpaintPipeline, EulerAncestralDiscreteScheduler
               from safetensors import safe_open
               path = os.path.expanduser("~/models/coco.safetensors")
@@ -336,6 +373,20 @@ jobs:
                       p.scheduler.config, prediction_type="v_prediction", rescale_betas_zero_snr=True, timestep_spacing="trailing")
               else:
                   p.scheduler = EulerAncestralDiscreteScheduler.from_config(p.scheduler.config)
+              if SPEED:
+                  old = p.scheduler
+                  try:
+                      if vpred:
+                          raise RuntimeError("this model is v-prediction")
+                      from diffusers import TCDScheduler
+                      p.scheduler = TCDScheduler.from_config(p.scheduler.config)
+                      p.load_lora_weights(os.path.expanduser("~/lora/Hyper-SDXL-1step-lora.safetensors"))
+                      p.fuse_lora()
+                      print("speed LoRA loaded (TCD scheduler)", flush=True)
+                  except Exception as ex:
+                      print(f"speed LoRA failed ({ex!r}) - running the normal way", flush=True)
+                      p.scheduler = old
+                      SPEED, STEPS, GUIDE, FAST_CFG = False, STEPS0, GUIDE0, FAST0
               p.set_progress_bar_config(disable=True)
               return p
 
@@ -372,9 +423,25 @@ jobs:
                   rem &= ~keep
               return wins
 
-          def save_img(path, arr):
+          def save_img(path, arr, op_=None):
               im = Image.fromarray(arr)
-              if OUTFMT == "png":
+              if OUTFMT == "original":
+                  src = Image.open(op_)
+                  ext, fmt, icc = os.path.splitext(op_)[1], src.format, src.info.get("icc_profile")
+                  if fmt == "JPEG":  # same quality = the original's own quantization tables and subsampling
+                      from PIL import JpegImagePlugin
+                      im.save(path + ext, "JPEG", qtables=src.quantization, subsampling=JpegImagePlugin.get_sampling(src), icc_profile=icc)
+                  elif fmt == "PNG":
+                      im.save(path + ext, "PNG", icc_profile=icc)
+                  elif fmt == "WEBP":
+                      with open(op_, "rb") as fh:
+                          lossless = b"VP8L" in fh.read(40)
+                      im.save(path + ext, "WEBP", lossless=lossless, quality=100 if lossless else 95, icc_profile=icc)
+                  elif fmt == "BMP":
+                      im.save(path + ext, "BMP")
+                  else:
+                      im.save(path + ".png")
+              elif OUTFMT == "png":
                   im.save(path + ".png")
               elif OUTFMT == "webp":
                   im.save(path + ".webp", "WEBP", lossless=True, quality=100)
@@ -447,14 +514,14 @@ jobs:
                   kk = int(sig * 3) * 2 + 1
                   al = cv2.GaussianBlur(cv2.dilate(keep, np.ones((kk, kk), np.uint8)).astype(np.float32) / 255, (0, 0), sig)[..., None]
                   info.append((k, l, t, side, mk, al))
-              jobs.append((stem, oa, mask, info, od))
+              jobs.append((stem, oa, mask, info, od, op))
 
           # ---- all photos are prepared: load the big model and generate ----
           if not jobs:
               raise SystemExit("Nothing to edit")
           pipe = load_pipe()
           print("model loaded", flush=True)
-          for stem, oa, mask, info, od in jobs:
+          for stem, oa, mask, info, od, op in jobs:
               for d in DEN:
                   full = oa.copy()
                   t0 = time.time()
@@ -465,6 +532,8 @@ jobs:
                       gen = torch.Generator("cpu").manual_seed(SEED + k)
                       kw = dict(prompt=PROMPT, negative_prompt=NEG, image=ic, mask_image=mc, strength=d,
                                 num_inference_steps=STEPS, guidance_scale=GUIDE, height=RES, width=RES, generator=gen)
+                      if SPEED:
+                          kw["eta"] = 0.3  # TCD: lower = more detail
                       out = None
                       if FAST_CFG:
                           def cut_guidance(p, i, t, c):
@@ -492,7 +561,7 @@ jobs:
                       base = full[t:t + side, l:l + side].astype(np.float32)
                       full[t:t + side, l:l + side] = (o2 * al + base * (1 - al)).clip(0, 255).astype(np.uint8)
                       print(f"  d={d:.2f} window {n}/{len(info)} done ({time.time() - t0:.0f}s so far)", flush=True)
-                  save_img(f"results/{stem}_v{VER:03d}_d{d:.2f}", full)
+                  save_img(f"results/{stem}_v{VER:03d}_d{d:.2f}", full, op)
                   chg = np.abs(full.astype(np.int16) - oa.astype(np.int16)).max(2)
                   print(f"saved {stem}_v{VER:03d}_d{d:.2f}  (changed pixels: {100.0 * (chg > 10).mean():.2f}% of image, mean change inside mask: {chg[mask > 0].mean():.1f})", flush=True)
           PY
@@ -505,6 +574,35 @@ jobs:
         with:
           name: part-${{ matrix.ver }}
           path: part-${{ matrix.ver }}.zip
+          retention-days: 1
+          compression-level: 0
+          overwrite: true
+
+      # after every finished part, rebuild the combined artifact with all parts finished so far
+      # (the merge job at the very end rebuilds it once more, so nothing is ever lost)
+      - uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          pattern: part-*
+          merge-multiple: true
+          path: parts
+
+      - name: Rebuild the combined zip
+        id: comb
+        continue-on-error: true
+        run: |
+          mkdir -p parts final
+          cp "part-${{ matrix.ver }}.zip" parts/
+          for z in parts/*.zip; do 7z x -p"$ZIP_PASSWORD" -y -ofinal "$z" > /dev/null; done
+          ls parts
+          cd final/results && 7z a -tzip -mem=AES256 -p"$ZIP_PASSWORD" ../../unique-results.zip . > /dev/null
+
+      - uses: actions/upload-artifact@v4
+        if: steps.comb.outcome == 'success'
+        continue-on-error: true
+        with:
+          name: "Unique #${{ github.run_number }}"
+          path: unique-results.zip
           retention-days: 1
           compression-level: 0
           overwrite: true
