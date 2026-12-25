@@ -1,0 +1,539 @@
+name: Unique
+
+# Prompt inpaint with the coco style NoobAI XL v6.0 model only (no reference images).
+# Repo layout:
+#   ToBeEdit/*.zip    encrypted zips containing Pic1.png (photo) + Pic1_masked.png (white = area to edit)
+# Secrets: ZIP_PASSWORD (opens the zips, encrypts the result)
+#          CIVITAI_TOKEN (optional, only a fallback if the torrent download of the coco model fails)
+# Result = one encrypted artifact "Unique #<run>". Models are cached under the same keys as Reference Inpaint.
+
+on:
+  workflow_dispatch:
+    inputs:
+      versions:
+        description: "Number of versions (seeds), 1-100"
+        default: "2"
+      denoise:
+        description: "Denoise for every version (0.2 = light polish, stays close to the photo, 1.0 = free redraw from your prompt). Only denoise x steps are really run"
+        default: "0.2"
+      prompt:
+        description: "What to draw inside the mask (anime tags work, e.g. 'closed eye, eyelashes'). Blank = just continue the surroundings"
+        default: ""
+      negative_prompt:
+        description: "What to avoid"
+        default: "worst quality, low quality, lowres, bad anatomy, bad hands, jpeg artifacts, signature, watermark, text, blurry, deformed"
+      guidance:
+        description: "How strongly to follow the prompt (auto = 5.5)"
+        default: "auto"
+      fast_guidance:
+        description: "SPEED-UP: turn the prompt guidance off for the second half of the steps. Makes a run about 25% faster with little visible change, since late steps only polish. Off = normal"
+        type: boolean
+        default: false
+      prediction:
+        description: "How the model predicts noise. auto reads it from the model file; change only if pictures look burnt or grey"
+        type: choice
+        default: auto
+        options:
+          - auto
+          - eps
+          - vpred
+      mask_grow:
+        description: "Grow the mask by px (at the working size)"
+        default: "8"
+      fill_shape:
+        description: "Fill the inside of scribbled shapes and close gaps between strokes"
+        type: boolean
+        default: true
+      shrink_to:
+        description: "Shrink the photo first: long side in px (the result stays this size). off = keep full size"
+        type: choice
+        default: "off"
+        options:
+          - "off"
+          - "3200"
+          - "2560"
+          - "2048"
+          - "1600"
+          - "1280"
+      resolution:
+        description: "Working resolution (higher = sharper and much slower)"
+        type: choice
+        default: "768"
+        options:
+          - "512"
+          - "768"
+          - "896"
+          - "1024"
+          - "1280"
+      window:
+        description: "Area SD looks at around the mask in px. auto = same as resolution (no shrinking, sharpest)"
+        type: choice
+        default: auto
+        options:
+          - auto
+          - "1024"
+          - "1280"
+          - "1536"
+          - "2048"
+      steps:
+        description: "Sampling steps (only denoise x steps are really run: 50 steps at 0.2 = 10 real steps)"
+        default: "50"
+      out_format:
+        description: "Result file format (png is lossless, best when you edit the result again)"
+        type: choice
+        default: png
+        options:
+          - png
+          - webp
+          - jpg
+      seed:
+        description: "Base seed (blank = random)"
+        default: ""
+      only:
+        description: "Only this image name, e.g. Pic1 (blank = all)"
+        default: ""
+      debug_files:
+        description: "Also put debug pictures (mask overlay, what SD saw) in the result"
+        type: boolean
+        default: false
+      parallel:
+        description: "Max parallel runners (the free plan runs about 20 at a time)"
+        default: "20"
+
+permissions:
+  contents: read
+
+env:
+  PYTHONUNBUFFERED: "1"
+  COCO_KEY: coco-noobai-v60-safetensors-v1
+  COCO_SHA256: 6C911E355E7DCD0E6CAD16404A54AE1937CB06342136186774BA710F0C5D87AE
+
+jobs:
+  setup:
+    runs-on: ubuntu-latest
+    outputs:
+      list: ${{ steps.plan.outputs.list }}
+      seed: ${{ steps.plan.outputs.seed }}
+      hf_key: ${{ steps.plan.outputs.hf_key }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Plan versions and seed
+        id: plan
+        env:
+          VERSIONS: ${{ inputs.versions }}
+          SEED_IN: ${{ inputs.seed }}
+        run: |
+          shopt -s nullglob
+          zips=(ToBeEdit/*.zip ToBeEdit/*.7z)
+          [ ${#zips[@]} -gt 0 ] || { echo "No zip found in ToBeEdit/"; exit 1; }
+          N=$(python3 -c "import os;print(max(1,min(100,int(os.environ['VERSIONS']))))")
+          echo "list=$(python3 -c "import json;print(json.dumps(list(range(1,$N+1))))")" >> "$GITHUB_OUTPUT"
+          SEED="$SEED_IN"
+          if [ -z "$SEED" ]; then SEED=$((RANDOM*32768+RANDOM)); fi
+          echo "seed=$SEED" >> "$GITHUB_OUTPUT"
+          echo "hf_key=hf-coco-sdxl-false-v2" >> "$GITHUB_OUTPUT"
+          echo "Base seed: $SEED, versions: $N, zips: ${#zips[@]}"
+
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /opt/hostedtoolcache/CodeQL /usr/local/.ghcup 2>/dev/null || true
+          df -h /
+
+      # same cache keys as the Reference Inpaint workflow, so the models are shared between both
+      - name: Cache small models
+        id: cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/huggingface
+          key: ${{ steps.plan.outputs.hf_key }}
+
+      - name: Download small models (only on cache miss)
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          pip install -q huggingface_hub
+          python3 - <<'PY'
+          from huggingface_hub import snapshot_download
+          snapshot_download("stable-diffusion-v1-5/stable-diffusion-inpainting", allow_patterns=["feature_extractor/*"])
+          # only the small config files, the weights come from the single coco file
+          snapshot_download("stabilityai/stable-diffusion-xl-base-1.0", allow_patterns=[
+              "model_index.json", "scheduler/*", "tokenizer/*", "tokenizer_2/*",
+              "text_encoder/config.json", "text_encoder_2/config.json", "unet/config.json", "vae/config.json"])
+          PY
+
+      # ---- the coco model (6.85 GB): downloaded once by torrent, then kept in the cache ----
+      - name: Cache the coco model
+        id: coco
+        uses: actions/cache@v4
+        with:
+          path: ~/models/coco.safetensors
+          key: ${{ env.COCO_KEY }}
+
+      - name: Download the coco model by torrent
+        if: steps.coco.outputs.cache-hit != 'true'
+        env:
+          CIVITAI_TOKEN: ${{ secrets.CIVITAI_TOKEN }}
+        run: |
+          mkdir -p ~/models dl
+          sudo apt-get install -y -q aria2 > /dev/null
+          MAGNET="magnet:?xt=urn:btih:CCB877FDB2827E1ED8AED5793233C4CDA7CD28A6&dn=cocoStyleNoobaiXL_v60.safetensors"
+          for t in udp://tracker.opentrackr.org:1337/announce udp://open.demonii.com:1337/announce udp://open.stealth.si:80/announce udp://tracker.torrent.eu.org:451/announce udp://tracker.qu.ax:6969/announce udp://tracker.bittor.pw:1337/announce udp://exodus.desync.com:6969/announce udp://tracker.torrent.eu.org:451/announce; do
+            MAGNET="$MAGNET&tr=$t"
+          done
+          # gives up when nothing arrives for 10 minutes, or after 70 minutes in total
+          timeout 70m aria2c --seed-time=0 --bt-stop-timeout=600 --enable-dht=true --bt-max-peers=100 \
+            --file-allocation=none --summary-interval=60 --max-connection-per-server=1 --dir=dl "$MAGNET" || echo "torrent download did not finish"
+          F=$(find dl -type f -name '*.safetensors' -size +6G | head -1)
+          if [ -z "$F" ] && [ -n "$CIVITAI_TOKEN" ]; then
+            echo "Torrent failed - trying CivitAI (version 2701457)"
+            curl -fL --retry 3 -H "Authorization: Bearer $CIVITAI_TOKEN" -o dl/coco.safetensors "https://civitai.com/api/download/models/2701457" || true
+            F=$(find dl -type f -name '*.safetensors' -size +6G | head -1)
+          fi
+          [ -n "$F" ] || { echo "Could not download the coco model (no seeders? add a CIVITAI_TOKEN secret as fallback, or try again later)"; exit 1; }
+          SUM=$(sha256sum "$F" | cut -d' ' -f1 | tr a-f A-F)
+          echo "sha256 $SUM"
+          [ "$SUM" = "$COCO_SHA256" ] || { echo "Checksum does not match the expected file - refusing to use it"; exit 1; }
+          mv "$F" ~/models/coco.safetensors
+          rm -rf dl
+          ls -la ~/models
+
+  run:
+    needs: setup
+    if: ${{ !failure() && !cancelled() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      max-parallel: ${{ fromJSON(inputs.parallel) }}
+      matrix:
+        ver: ${{ fromJSON(needs.setup.outputs.list) }}
+    env:
+      ZIP_PASSWORD: ${{ secrets.ZIP_PASSWORD }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Free disk space and add swap (the coco model needs about 14 GB of memory)
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /opt/hostedtoolcache/CodeQL /usr/local/.ghcup 2>/dev/null || true
+          sudo swapoff -a || true
+          sudo fallocate -l 12G /mnt/swapfile && sudo chmod 600 /mnt/swapfile && sudo mkswap /mnt/swapfile > /dev/null && sudo swapon /mnt/swapfile
+          free -h; df -h /
+
+      - name: Restore small models
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.cache/huggingface
+          key: ${{ needs.setup.outputs.hf_key }}
+
+      - name: Restore the coco model
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/models/coco.safetensors
+          key: ${{ env.COCO_KEY }}
+          fail-on-cache-miss: true
+
+      - name: Install
+        run: |
+          pip install -q torch --index-url https://download.pytorch.org/whl/cpu
+          pip install -q diffusers transformers accelerate safetensors huggingface_hub opencv-python-headless pillow numpy
+          command -v 7z >/dev/null || sudo apt-get install -y -q p7zip-full
+
+      - name: Open encrypted zips
+        run: |
+          shopt -s nullglob
+          mkdir -p work/edit
+          n=0
+          for z in ToBeEdit/*.zip ToBeEdit/*.7z; do
+            n=$((n+1)); 7z x -p"$ZIP_PASSWORD" -y -o"work/edit/z$n" "$z" > /dev/null
+          done
+          [ "$n" -gt 0 ] || { echo "No zip found in ToBeEdit/"; exit 1; }
+
+      - name: Inpaint
+        env:
+          VER: ${{ matrix.ver }}
+          SEED: ${{ needs.setup.outputs.seed }}
+          DENOISE: ${{ inputs.denoise }}
+          MASK_GROW: ${{ inputs.mask_grow }}
+          FILL: ${{ inputs.fill_shape }}
+          SHRINK: ${{ inputs.shrink_to }}
+          WINDOW: ${{ inputs.window }}
+          OUTFMT: ${{ inputs.out_format }}
+          STEPS: ${{ inputs.steps }}
+          RES: ${{ inputs.resolution }}
+          ONLY: ${{ inputs.only }}
+          DEBUG: ${{ inputs.debug_files }}
+          PROMPT_IN: ${{ inputs.prompt }}
+          NEG_IN: ${{ inputs.negative_prompt }}
+          GUIDE_IN: ${{ inputs.guidance }}
+          PRED_IN: ${{ inputs.prediction }}
+          FAST_CFG: ${{ inputs.fast_guidance }}
+        run: |
+          cat > run.py <<'PY'
+          import os, sys, time, json
+          import numpy as np, cv2, torch
+          from PIL import Image, ImageOps
+
+          E = os.environ
+          VER = int(E["VER"]); SEED = int(E["SEED"]) + VER
+          DEN = [float(E["DENOISE"].replace(" ", "").split(",")[0])]  # one value for every version
+          GROW, STEPS, RES = int(E["MASK_GROW"]), int(E["STEPS"]), int(E["RES"])
+          FILL, SHRINK, WINDOW, OUTFMT = E["FILL"] == "true", E["SHRINK"], E["WINDOW"], E["OUTFMT"]
+          ONLY = E.get("ONLY", "").strip()
+          DEBUG = E.get("DEBUG", "false") == "true"
+          torch.set_num_threads(os.cpu_count() or 4)
+          EXT = (".jpg", ".jpeg", ".png", ".webp", ".bmp")
+          PROMPT = ("masterpiece, best quality, newest, absurdres, highres, " + E.get("PROMPT_IN", "").strip()).rstrip(", ")
+          NEG = E.get("NEG_IN", "").strip()
+          FAST_CFG = E.get("FAST_CFG", "false") == "true"
+          GUIDE = 5.5 if E.get("GUIDE_IN", "auto") == "auto" else float(E["GUIDE_IN"])
+          print(f"coco-sdxl, prompt: {PROMPT!r}", flush=True)
+
+          def imgs(root):
+              r = []
+              for dp, _, fs in os.walk(root):
+                  if "__MACOSX" in dp:
+                      continue
+                  r += [os.path.join(dp, f) for f in fs if f.lower().endswith(EXT) and not f.startswith(".")]
+              return sorted(r)
+
+          def load(p):
+              return ImageOps.exif_transpose(Image.open(p)).convert("RGB")
+
+          edit = imgs("work/edit")
+          origs, masked = {}, {}
+          for p in edit:
+              s = os.path.splitext(os.path.basename(p))[0]
+              if s.lower().endswith("_masked"):
+                  masked[s[:-7]] = p
+              else:
+                  origs[s] = p
+          pairs = [(s, origs[s], masked[s]) for s in sorted(origs) if s in masked and (not ONLY or s == ONLY)]
+          if not pairs:
+              raise SystemExit("No Name + Name_masked pairs found")
+          print(f"v{VER}: {len(pairs)} image(s), seed {SEED}", flush=True)
+
+          def load_pipe():
+              from diffusers import StableDiffusionXLInpaintPipeline, EulerAncestralDiscreteScheduler
+              from safetensors import safe_open
+              path = os.path.expanduser("~/models/coco.safetensors")
+              with safe_open(path, "pt") as f:
+                  has_v = "v_pred" in set(f.keys())
+              pred = E.get("PRED_IN", "auto")
+              vpred = pred == "vpred" or (pred == "auto" and has_v)
+              print(f"prediction type: {'v-prediction' if vpred else 'epsilon'} (setting {pred}, v_pred key in file: {has_v})", flush=True)
+              p = StableDiffusionXLInpaintPipeline.from_single_file(
+                  path, torch_dtype=torch.float32, config="stabilityai/stable-diffusion-xl-base-1.0")
+              if vpred:
+                  p.scheduler = EulerAncestralDiscreteScheduler.from_config(
+                      p.scheduler.config, prediction_type="v_prediction", rescale_betas_zero_snr=True, timestep_spacing="trailing")
+              else:
+                  p.scheduler = EulerAncestralDiscreteScheduler.from_config(p.scheduler.config)
+              p.set_progress_bar_config(disable=True)
+              return p
+
+          # EXIF orientation -> the transpose that turns raw file pixels into the upright photo
+          TRANSPOSE = {2: Image.Transpose.FLIP_LEFT_RIGHT, 3: Image.Transpose.ROTATE_180, 4: Image.Transpose.FLIP_TOP_BOTTOM,
+                       5: Image.Transpose.TRANSPOSE, 6: Image.Transpose.ROTATE_270, 7: Image.Transpose.TRANSVERSE,
+                       8: Image.Transpose.ROTATE_90}
+
+          def shrink_mask(mk, n):  # any coverage counts, so thin strokes never vanish
+              return (cv2.resize(mk, (n, n), interpolation=cv2.INTER_AREA) > 8).astype(np.uint8) * 255
+
+          def plan_windows(mask, S):
+              """Cover every mask pixel. Each window inpaints all the mask still left inside it, but only keeps
+              the pixels away from its edge; the rest waits for the next window, which already sees the finished
+              neighbour as context, so strokes continue across windows without a cut."""
+              H, W = mask.shape
+              rem = mask > 0
+              E = S // 8
+              inner = S - 2 * E
+              wins = []
+              while rem.any():
+                  ys, xs = np.nonzero(rem)
+                  i = int(np.argmin(ys.astype(np.int64) * W + xs))
+                  ay, ax = int(ys[i]), int(xs[i])
+                  sel = (ys >= ay) & (ys < ay + inner) & (xs >= ax - inner // 2) & (xs < ax - inner // 2 + inner)
+                  cx = int((xs[sel].min() + xs[sel].max() + 1) // 2); cy = int((ys[sel].min() + ys[sel].max() + 1) // 2)
+                  l = max(0, min(cx - S // 2, W - S)); t = max(0, min(cy - S // 2, H - S))
+                  x_lo = l + (E if l > 0 else 0); x_hi = l + S - (E if l + S < W else 0)
+                  y_lo = t + (E if t > 0 else 0); y_hi = t + S - (E if t + S < H else 0)
+                  keep = np.zeros_like(rem)
+                  keep[y_lo:y_hi, x_lo:x_hi] = rem[y_lo:y_hi, x_lo:x_hi]
+                  assert keep[ay, ax], "window planning failed"
+                  wins.append((l, t, S, rem[t:t + S, l:l + S].astype(np.uint8) * 255, keep[t:t + S, l:l + S].astype(np.uint8) * 255))
+                  rem &= ~keep
+              return wins
+
+          def save_img(path, arr):
+              im = Image.fromarray(arr)
+              if OUTFMT == "png":
+                  im.save(path + ".png")
+              elif OUTFMT == "webp":
+                  im.save(path + ".webp", "WEBP", lossless=True, quality=100)
+              else:
+                  im.save(path + ".jpg", quality=95)
+
+          os.makedirs("results", exist_ok=True)
+          jobs = []
+          for stem, op, mp in pairs:
+              raw = Image.open(op)
+              try:
+                  orient = int(raw.getexif().get(0x0112, 1))
+              except Exception:
+                  orient = 1
+              raw_size = raw.size
+              o = load(op)
+              W, H = o.size
+              mi = Image.open(mp).convert("L")  # the mask app: white = marked, same pixels as the original file
+              if orient in TRANSPOSE and mi.size == raw_size:
+                  mi = mi.transpose(TRANSPOSE[orient])  # follow the photo's EXIF rotation
+              if mi.size != o.size:
+                  if abs(mi.size[0] / mi.size[1] - W / H) > 0.02:
+                      print(f"SKIP {stem}: the mask and the photo have different shapes", flush=True); continue
+                  print(f"{stem}: mask size {mi.size} != photo {o.size}, resizing", flush=True)
+                  mi = mi.resize((W, H), Image.NEAREST)
+              mask = (np.asarray(mi) >= 128).astype(np.uint8) * 255
+              if mask.max() == 0:
+                  print(f"SKIP {stem}: no white area found in {os.path.basename(mp)}", flush=True); continue
+              print(f"{stem}: white mask covers {100.0 * (mask > 0).mean():.2f}% of the photo", flush=True)
+              oa = np.asarray(o)
+              if SHRINK != "off" and max(W, H) > int(SHRINK):
+                  k = int(SHRINK) / max(W, H)
+                  dim = (max(1, round(W * k)), max(1, round(H * k)))
+                  oa = cv2.resize(oa, dim, interpolation=cv2.INTER_AREA)
+                  mask = (cv2.resize(mask, dim, interpolation=cv2.INTER_AREA) > 8).astype(np.uint8) * 255
+                  print(f"{stem}: shrunk {W}x{H} -> {dim[0]}x{dim[1]} (the result stays this size)", flush=True)
+                  W, H = dim
+              o = Image.fromarray(oa)
+              if FILL:  # close gaps between strokes and fill the inside of scribbled shapes
+                  kc = max(9, int(max(W, H) * 0.008)) // 2 * 2 + 1
+                  mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (kc, kc)))
+                  cn, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+                  cv2.drawContours(mask, cn, -1, 255, -1)
+              if GROW > 0:
+                  kz = 2 * GROW + 1
+                  mask = cv2.dilate(mask, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (kz, kz)))
+              if mask.max() == 0:
+                  print(f"SKIP {stem}: mask vanished after shrinking", flush=True); continue
+              ys, xs = np.where(mask > 0)
+              print(f"{stem}: working size {W}x{H}, mask covers {100.0 * (mask > 0).mean():.2f}%, bbox x {xs.min()}-{xs.max() + 1}, y {ys.min()}-{ys.max() + 1}", flush=True)
+
+              S = min(RES if WINDOW == "auto" else int(WINDOW), W, H)
+              S = max(S, 64)
+              wins = plan_windows(mask, S)
+              covered = sum(int((w[4] > 0).sum()) for w in wins)
+              print(f"{stem}: {len(wins)} window(s) of {S}px, mask handled: {100.0 * covered / int((mask > 0).sum()):.1f}%", flush=True)
+
+              od = f"results/_debug/{stem}"  # only used when debug_files is on
+              if DEBUG:
+                  os.makedirs(od, exist_ok=True)
+              if DEBUG and VER == 1:  # debug: what was detected
+                  ov = oa.astype(np.float32)
+                  ov[mask > 0] = ov[mask > 0] * 0.4 + np.array([255, 0, 0]) * 0.6
+                  dbg = Image.fromarray(ov.astype(np.uint8)); dbg.thumbnail((1600, 1600))
+                  dbg.save(f"{od}/_debug_mask_overlay.jpg", quality=85)
+
+              info = []
+              for k, (l, t, side, mk, keep) in enumerate(wins):
+                  sig = max(2.0, side / 120)
+                  kk = int(sig * 3) * 2 + 1
+                  al = cv2.GaussianBlur(cv2.dilate(keep, np.ones((kk, kk), np.uint8)).astype(np.float32) / 255, (0, 0), sig)[..., None]
+                  info.append((k, l, t, side, mk, al))
+              jobs.append((stem, oa, mask, info, od))
+
+          # ---- all photos are prepared: load the big model and generate ----
+          if not jobs:
+              raise SystemExit("Nothing to edit")
+          pipe = load_pipe()
+          print("model loaded", flush=True)
+          for stem, oa, mask, info, od in jobs:
+              for d in DEN:
+                  full = oa.copy()
+                  t0 = time.time()
+                  for n, (k, l, t, side, mk, al) in enumerate(info, 1):
+                      cur = Image.fromarray(full[t:t + side, l:l + side])
+                      ic = cur.resize((RES, RES), Image.LANCZOS)
+                      mc = Image.fromarray(shrink_mask(mk, RES)).convert("L")
+                      gen = torch.Generator("cpu").manual_seed(SEED + k)
+                      kw = dict(prompt=PROMPT, negative_prompt=NEG, image=ic, mask_image=mc, strength=d,
+                                num_inference_steps=STEPS, guidance_scale=GUIDE, height=RES, width=RES, generator=gen)
+                      out = None
+                      if FAST_CFG:
+                          def cut_guidance(p, i, t, c):
+                              if i == int(p.num_timesteps * 0.5):  # second half: one model pass per step instead of two
+                                  for key in ("prompt_embeds", "add_text_embeds", "add_time_ids", "mask", "masked_image_latents"):
+                                      v = c.get(key)
+                                      if v is not None and v.shape[0] % 2 == 0:
+                                          c[key] = v.chunk(2)[-1]
+                                  p._guidance_scale = 0.0
+                              return c
+                          names = [x for x in ("prompt_embeds", "add_text_embeds", "add_time_ids", "mask", "masked_image_latents")
+                                   if x in getattr(pipe, "_callback_tensor_inputs", [])]
+                          try:
+                              out = pipe(callback_on_step_end=cut_guidance, callback_on_step_end_tensor_inputs=names, **kw).images[0]
+                          except Exception as ex:
+                              print(f"  fast_guidance failed ({ex!r}) - redoing this window the normal way", flush=True)
+                              kw["generator"] = torch.Generator("cpu").manual_seed(SEED + k)
+                      if out is None:
+                          out = pipe(**kw).images[0]
+                      if DEBUG and VER == 1 and k < 8:
+                          ic.save(f"{od}/_debug_w{k + 1:02d}_input.jpg", quality=90)
+                          mc.save(f"{od}/_debug_w{k + 1:02d}_mask.png")
+                          out.save(f"{od}/_debug_w{k + 1:02d}_raw_d{d:.2f}.jpg", quality=90)
+                      o2 = np.asarray(out.resize((side, side), Image.LANCZOS)).astype(np.float32)
+                      base = full[t:t + side, l:l + side].astype(np.float32)
+                      full[t:t + side, l:l + side] = (o2 * al + base * (1 - al)).clip(0, 255).astype(np.uint8)
+                      print(f"  d={d:.2f} window {n}/{len(info)} done ({time.time() - t0:.0f}s so far)", flush=True)
+                  save_img(f"results/{stem}_v{VER:03d}_d{d:.2f}", full)
+                  chg = np.abs(full.astype(np.int16) - oa.astype(np.int16)).max(2)
+                  print(f"saved {stem}_v{VER:03d}_d{d:.2f}  (changed pixels: {100.0 * (chg > 10).mean():.2f}% of image, mean change inside mask: {chg[mask > 0].mean():.1f})", flush=True)
+          PY
+          python3 run.py
+
+      - name: Encrypt part
+        run: 7z a -tzip -mem=AES256 -p"$ZIP_PASSWORD" "part-${{ matrix.ver }}.zip" results > /dev/null
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: part-${{ matrix.ver }}
+          path: part-${{ matrix.ver }}.zip
+          retention-days: 1
+          compression-level: 0
+          overwrite: true
+
+  merge:
+    needs: run
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    env:
+      ZIP_PASSWORD: ${{ secrets.ZIP_PASSWORD }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: part-*
+          merge-multiple: true
+          path: parts
+
+      - name: Combine the final images
+        run: |
+          command -v 7z >/dev/null || sudo apt-get install -y -q p7zip-full
+          mkdir final
+          for z in parts/*.zip; do 7z x -p"$ZIP_PASSWORD" -y -ofinal "$z" > /dev/null; done
+          find final -type f | sort
+          cd final/results && 7z a -tzip -mem=AES256 -p"$ZIP_PASSWORD" ../../unique-results.zip . > /dev/null
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: "Unique #${{ github.run_number }}"
+          path: unique-results.zip
+          retention-days: 1
+          compression-level: 0
+          overwrite: true
