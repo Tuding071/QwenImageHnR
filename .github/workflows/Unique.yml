@@ -5,16 +5,19 @@ name: Unique
 #   ToBeEdit/*.zip    encrypted zips containing Pic1.png (photo) + Pic1_masked.png (white = area to edit)
 # Secrets: ZIP_PASSWORD (opens the zips, encrypts the result)
 #          CIVITAI_TOKEN (optional, only a fallback if the torrent download of the coco model fails)
-# Result = one encrypted artifact "Unique #<run>". Models are cached under the same keys as Reference Inpaint.
+# Result: every version is uploaded as its own encrypted artifact part-N, and finished versions are also packed
+# (in the order they finish) into encrypted sets of 10: "Unique #<run> set 01", "set 02" ... A set is rewritten
+# while it fills up, so it can be downloaded at any moment. The last set holds the rest (e.g. 7 if some failed).
+# Models are cached under the same keys as Reference Inpaint.
 
 on:
   workflow_dispatch:
     inputs:
       versions:
-        description: "Number of versions (seeds), each one on its own runner"
+        description: "Number of versions (seeds), each one on its own runner. Finished versions are packed in sets of 10 as they finish"
         type: choice
         default: "1"
-        options: ["1", "2", "3", "4", "5", "6", "7", "8", "9", "10"]
+        options: ["1", "5", "10", "20", "30", "40", "50", "60", "70", "80", "90", "100"]
       denoise:
         description: "Denoise for every version (0.2 = light polish, stays close to the photo, 1.0 = free redraw from your prompt). Only denoise x steps are really run"
         default: "0.2"
@@ -109,6 +112,7 @@ on:
 
 permissions:
   contents: read
+  actions: read   # to list the finished parts of this run
 
 env:
   PYTHONUNBUFFERED: "1"
@@ -120,6 +124,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       list: ${{ steps.plan.outputs.list }}
+      sets: ${{ steps.plan.outputs.sets }}
       seed: ${{ steps.plan.outputs.seed }}
       hf_key: ${{ steps.plan.outputs.hf_key }}
     steps:
@@ -140,6 +145,7 @@ jobs:
           [ ${#zips[@]} -gt 0 ] || { echo "No zip found in ToBeEdit/"; exit 1; }
           N=$(python3 -c "import os;print(max(1,min(100,int(os.environ['VERSIONS']))))")
           echo "list=$(python3 -c "import json;print(json.dumps(list(range(1,$N+1))))")" >> "$GITHUB_OUTPUT"
+          echo "sets=$(python3 -c "import json;print(json.dumps(list(range(1,($N+9)//10+1))))")" >> "$GITHUB_OUTPUT"
           SEED="$SEED_IN"
           if [ -z "$SEED" ]; then SEED=$((RANDOM*32768+RANDOM)); fi
           echo "seed=$SEED" >> "$GITHUB_OUTPUT"
@@ -578,60 +584,105 @@ jobs:
           compression-level: 0
           overwrite: true
 
-      # after every finished part, rebuild the combined artifact with all parts finished so far
-      # (the merge job at the very end rebuilds it once more, so nothing is ever lost)
-      - uses: actions/download-artifact@v4
+      # pack this version into its set of 10 (sets fill in the order versions finish)
+      - name: Update the set of 10 this version belongs to
+        id: set
         continue-on-error: true
-        with:
-          pattern: part-*
-          merge-multiple: true
-          path: parts
-
-      - name: Rebuild the combined zip
-        id: comb
-        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN: ${{ github.run_id }}
         run: |
-          mkdir -p parts final
-          cp "part-${{ matrix.ver }}.zip" parts/
-          for z in parts/*.zip; do 7z x -p"$ZIP_PASSWORD" -y -ofinal "$z" > /dev/null; done
-          ls parts
-          cd final/results && 7z a -tzip -mem=AES256 -p"$ZIP_PASSWORD" ../../unique-results.zip . > /dev/null
+          # all finished parts of this run, in the order they finished (oldest first)
+          list_parts() {
+            gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN/artifacts?per_page=100" --paginate \
+              --jq '.artifacts[] | select(.expired == false and (.name | startswith("part-"))) | [.created_at, .name] | @tsv' | sort
+          }
+          # members.txt = names of the parts of set $SET  ->  one encrypted zip with their pictures
+          build_set() {
+            mkdir -p parts final
+            args=(); while read -r m; do args+=(-n "$m"); done < members.txt
+            gh run download "$RUN" "${args[@]}" -D parts
+            for z in $(find parts -name '*.zip' | sort); do 7z x -p"$ZIP_PASSWORD" -y -ofinal "$z" > /dev/null; done
+            find final -type f | sort
+            (cd final/results && 7z a -tzip -mem=AES256 -p"$ZIP_PASSWORD" ../../unique-set.zip . > /dev/null)
+          }
+          ME="part-${{ matrix.ver }}"
+          for t in 1 2 3 4 5 6; do
+            list_parts > list.tsv
+            pos=$(awk -F'\t' -v m="$ME" '$2 == m {print NR; exit}' list.tsv)
+            [ -n "$pos" ] && break
+            sleep 5
+          done
+          [ -n "$pos" ] || { echo "own part not listed yet - the final job will build the set"; exit 1; }
+          SET=$(( (pos - 1) / 10 + 1 ))
+          sed -n "$(( (SET - 1) * 10 + 1 )),$(( SET * 10 ))p" list.tsv | cut -f2 > members.txt
+          echo "version ${{ matrix.ver }} finished as number $pos -> set $SET with: $(tr '\n' ' ' < members.txt)"
+          build_set
+          echo "setpad=$(printf '%02d' "$SET")" >> "$GITHUB_OUTPUT"
 
       - uses: actions/upload-artifact@v4
-        if: steps.comb.outcome == 'success'
+        if: steps.set.outcome == 'success'
         continue-on-error: true
         with:
-          name: "Unique #${{ github.run_number }}"
-          path: unique-results.zip
+          name: "Unique #${{ github.run_number }} set ${{ steps.set.outputs.setpad }}"
+          path: unique-set.zip
           retention-days: 1
           compression-level: 0
           overwrite: true
 
+  # the very last pass: rebuild every set once more from the complete list, so a part that finished
+  # at the same moment as another can never be missing
   merge:
-    needs: run
+    needs: [setup, run]
     if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        set: ${{ fromJSON(needs.setup.outputs.sets) }}
     env:
       ZIP_PASSWORD: ${{ secrets.ZIP_PASSWORD }}
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      RUN: ${{ github.run_id }}
     steps:
-      - uses: actions/download-artifact@v4
-        with:
-          pattern: part-*
-          merge-multiple: true
-          path: parts
-
-      - name: Combine the final images
+      - name: Build this set
+        id: build
         run: |
           command -v 7z >/dev/null || sudo apt-get install -y -q p7zip-full
-          mkdir final
-          for z in parts/*.zip; do 7z x -p"$ZIP_PASSWORD" -y -ofinal "$z" > /dev/null; done
-          find final -type f | sort
-          cd final/results && 7z a -tzip -mem=AES256 -p"$ZIP_PASSWORD" ../../unique-results.zip . > /dev/null
+          # all finished parts of this run, in the order they finished (oldest first)
+          list_parts() {
+            gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN/artifacts?per_page=100" --paginate \
+              --jq '.artifacts[] | select(.expired == false and (.name | startswith("part-"))) | [.created_at, .name] | @tsv' | sort
+          }
+          # members.txt = names of the parts of set $SET  ->  one encrypted zip with their pictures
+          build_set() {
+            mkdir -p parts final
+            args=(); while read -r m; do args+=(-n "$m"); done < members.txt
+            gh run download "$RUN" "${args[@]}" -D parts
+            for z in $(find parts -name '*.zip' | sort); do 7z x -p"$ZIP_PASSWORD" -y -ofinal "$z" > /dev/null; done
+            find final -type f | sort
+            (cd final/results && 7z a -tzip -mem=AES256 -p"$ZIP_PASSWORD" ../../unique-set.zip . > /dev/null)
+          }
+          SET=${{ matrix.set }}
+          list_parts > list.tsv
+          sed -n "$(( (SET - 1) * 10 + 1 )),$(( SET * 10 ))p" list.tsv | cut -f2 > members.txt
+          if [ ! -s members.txt ]; then
+            echo "No finished version for set $SET"
+            echo "empty=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "set $SET: $(tr '\n' ' ' < members.txt)"
+          build_set
+          echo "empty=false" >> "$GITHUB_OUTPUT"
+          echo "setpad=$(printf '%02d' "$SET")" >> "$GITHUB_OUTPUT"
 
       - uses: actions/upload-artifact@v4
+        if: steps.build.outputs.empty == 'false'
         with:
-          name: "Unique #${{ github.run_number }}"
-          path: unique-results.zip
+          name: "Unique #${{ github.run_number }} set ${{ steps.build.outputs.setpad }}"
+          path: unique-set.zip
           retention-days: 1
           compression-level: 0
           overwrite: true
